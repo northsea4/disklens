@@ -194,11 +194,16 @@ export default function App() {
             restoredChanges++
           }
         }
-        const restoredBackup = draft.backupRoot !== nextBackupRoot ? draft.backupRoot : nextBackupRoot
-        if (restoredChanges > 0 || restoredBackup !== nextBackupRoot) {
+        const backupChanged = draft.backupRoot !== nextBackupRoot
+        const restoredBackup = backupChanged ? draft.backupRoot : nextBackupRoot
+        if (restoredChanges > 0 || backupChanged) {
           setDecisions(merged)
           setBackupRoot(restoredBackup)
-          pushToast('已恢复上次未保存草稿', `保留了 ${restoredChanges} 项本地勾选记录`, 'info')
+          const detail =
+            restoredChanges > 0
+              ? `保留了 ${restoredChanges} 项本地勾选记录`
+              : '保留了上次选择的冷备目标卷'
+          pushToast('已恢复上次未保存草稿', detail, 'info')
         }
       }
     } catch (err) {
@@ -208,32 +213,58 @@ export default function App() {
     }
   }, [pushToast])
 
-  const refreshMetaPreservingDraft = useCallback(async () => {
-    try {
-      const [ov, itResp, ignResp] = await Promise.all([
-        apiFetch<OverviewResponse>('/api/overview'),
-        apiFetch<ItemsResponse>('/api/items'),
-        apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[] }>('/api/ignore'),
-      ])
-      setOverview(ov)
-      setItemsData(itResp)
-      setIgnoreRules(ignResp.ignore ?? [])
-      setScanExcludes(ignResp.scan_exclude ?? [])
-      setDecisions((prev) => {
-        const next: Record<string, ActionType> = {}
-        for (const item of itResp.items ?? []) {
-          if (item.risk === 'redline' || item.action_mode === 'redline') {
-            next[item.id] = 'keep'
-          } else {
-            next[item.id] = prev[item.id] ?? 'keep'
+  const refreshMetaPreservingDraft = useCallback(
+    async (options?: {
+      prevHiddenIgnoredIds?: Set<string>
+      prevDecisions?: Record<string, ActionType>
+    }): Promise<{ resetCount: number }> => {
+      try {
+        const [ov, itResp, ignResp] = await Promise.all([
+          apiFetch<OverviewResponse>('/api/overview'),
+          apiFetch<ItemsResponse>('/api/items'),
+          apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[] }>('/api/ignore'),
+        ])
+        setOverview(ov)
+        setItemsData(itResp)
+        setIgnoreRules(ignResp.ignore ?? [])
+        setScanExcludes(ignResp.scan_exclude ?? [])
+
+        const newlyHiddenIgnoredIds = new Set<string>()
+        let resetCount = 0
+        if (options?.prevHiddenIgnoredIds) {
+          for (const item of itResp.items ?? []) {
+            if (item.ignored && !item.wake_reason && !options.prevHiddenIgnoredIds.has(item.id)) {
+              newlyHiddenIgnoredIds.add(item.id)
+              if (!item.handled && (options.prevDecisions?.[item.id] ?? 'keep') !== 'keep') {
+                resetCount++
+              }
+            }
           }
         }
-        return next
-      })
-    } catch (err) {
-      pushToast('刷新状态失败', err instanceof Error ? err.message : String(err), 'error')
-    }
-  }, [pushToast])
+
+        setDecisions((prev) => {
+          const next: Record<string, ActionType> = {}
+          for (const item of itResp.items ?? []) {
+            if (
+              item.risk === 'redline' ||
+              item.action_mode === 'redline' ||
+              newlyHiddenIgnoredIds.has(item.id)
+            ) {
+              next[item.id] = 'keep'
+            } else {
+              next[item.id] = prev[item.id] ?? 'keep'
+            }
+          }
+          return next
+        })
+        return { resetCount }
+      } catch (err) {
+        pushToast('刷新状态失败', err instanceof Error ? err.message : String(err), 'error')
+        return { resetCount: 0 }
+      }
+    },
+    [pushToast],
+  )
 
   useEffect(() => {
     // Strip ?token=... from address bar once cookie has been set by the server
@@ -267,23 +298,22 @@ export default function App() {
   }, [allItems, backupRoot, decisions, savedBackupRoot, savedDecisions])
 
   useEffect(() => {
+    if (loading || !itemsData?.snapshot_id) return
     if (!isDirty) {
       clearLocalDraft()
       return
     }
-    const snapId = itemsData?.snapshot_id ?? ''
-    if (snapId) {
-      try {
-        const payload: LocalDraft = {
-          snapshotId: snapId,
-          savedAt: lastSavedAt,
-          decisions,
-          backupRoot,
-        }
-        window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(payload))
-      } catch {
-        // Ignore storage errors
+    const snapId = itemsData.snapshot_id
+    try {
+      const payload: LocalDraft = {
+        snapshotId: snapId,
+        savedAt: lastSavedAt,
+        decisions,
+        backupRoot,
       }
+      window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(payload))
+    } catch {
+      // Ignore storage errors
     }
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault()
@@ -291,7 +321,7 @@ export default function App() {
     }
     window.addEventListener('beforeunload', onBeforeUnload)
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [backupRoot, decisions, isDirty, itemsData?.snapshot_id, lastSavedAt])
+  }, [backupRoot, decisions, isDirty, itemsData?.snapshot_id, lastSavedAt, loading])
 
   useEffect(() => {
     const updateStuck = () => {
@@ -350,6 +380,13 @@ export default function App() {
     }
     return [...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
   }, [pendingItems])
+
+  useEffect(() => {
+    if (categoryFilter === 'all') return
+    if (!categoryEntries.some(([cat]) => cat === categoryFilter)) {
+      setCategoryFilter('all')
+    }
+  }, [categoryEntries, categoryFilter])
 
   const filteredPending = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -553,13 +590,23 @@ export default function App() {
     warn_growth_gb: number
   }) => {
     setConfigMutating(true)
+    const prevHiddenIgnoredIds = new Set(
+      allItems.filter((it) => it.ignored && !it.wake_reason).map((it) => it.id),
+    )
     try {
       await apiFetch('/api/ignore', {
         method: 'POST',
         body: JSON.stringify(rule),
       })
-      pushToast('已保存审核忽略规则', rule.match)
-      await refreshMetaPreservingDraft()
+      const { resetCount } = await refreshMetaPreservingDraft({
+        prevHiddenIgnoredIds,
+        prevDecisions: decisions,
+      })
+      const detail =
+        resetCount > 0
+          ? `${rule.match}（已将 ${resetCount} 项待清理决策自动重置为保留）`
+          : rule.match
+      pushToast('已保存审核忽略规则', detail)
     } catch (err) {
       pushToast('保存忽略规则失败', err instanceof Error ? err.message : String(err), 'error')
       throw err
@@ -630,7 +677,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 pb-24">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 h-14 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur-md flex items-center">
+      <header className="sticky top-0 z-30 min-h-14 py-1.5 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur-md flex items-center">
         <div className="mx-auto w-full max-w-7xl px-3 sm:px-6 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="h-8 w-8 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400 font-bold text-sm">

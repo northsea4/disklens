@@ -9,7 +9,6 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import {
-  extractBackupSubdir,
   findMatchingVolume,
   formatBytes,
   formatFsType,
@@ -48,7 +47,11 @@ export function OverviewKpis({
 
   const volumes = overview?.external_volumes ?? []
   const selectedVol = findMatchingVolume(volumes, backupRoot)
-  const subdir = selectedVol ? extractBackupSubdir(selectedVol.path, backupRoot) : ''
+  const normalizedBackupRoot = backupRoot.trim().replace(/\/+$/, '')
+  const normalizedVolPath = selectedVol ? selectedVol.path.replace(/\/+$/, '') : ''
+  const hasCustomSubdir = Boolean(
+    selectedVol && normalizedBackupRoot && normalizedBackupRoot !== normalizedVolPath,
+  )
   const isExfat = isExfatLike(selectedVol?.fs_type)
   const backupInsufficient =
     backupBytes > 0 && selectedVol != null && backupBytes + TWO_GIB > selectedVol.free_bytes
@@ -61,9 +64,7 @@ export function OverviewKpis({
       onBackupRootChange('')
       return
     }
-    const cleanVol = val.replace(/\/+$/, '')
-    const cleanSub = subdir.trim().replace(/^\/+|\/+$/g, '')
-    onBackupRootChange(cleanSub ? `${cleanVol}/${cleanSub}` : cleanVol)
+    onBackupRootChange(val.replace(/\/+$/, ''))
   }
 
   return (
@@ -186,9 +187,9 @@ export function OverviewKpis({
               ))}
             </SelectContent>
           </Select>
-          {subdir && selectedVol && (
-            <div className="text-[11px] text-zinc-400 truncate">
-              归档子目录：<code className="font-mono text-zinc-200">{backupRoot}</code>
+          {hasCustomSubdir && (
+            <div className="text-[11px] text-zinc-400 truncate" title={backupRoot}>
+              自定义归档路径：<code className="font-mono text-zinc-200">{backupRoot}</code>
             </div>
           )}
           {backupMissingVol && (

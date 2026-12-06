@@ -2,10 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowUp, ChevronUp, Download, HardDrive, Save } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import {
   cn,
-  extractBackupSubdir,
   findMatchingVolume,
   formatBytes,
   formatFsType,
@@ -59,7 +57,11 @@ export function FloatingDock({
 
   const plannedTotal = trashBytes + backupBytes + commandBytes
   const selectedVol = findMatchingVolume(volumes, backupRoot)
-  const subdir = selectedVol ? extractBackupSubdir(selectedVol.path, backupRoot) : ''
+  const normalizedBackupRoot = backupRoot.trim().replace(/\/+$/, '')
+  const normalizedVolPath = selectedVol ? selectedVol.path.replace(/\/+$/, '') : ''
+  const hasCustomSubdir = Boolean(
+    selectedVol && normalizedBackupRoot && normalizedBackupRoot !== normalizedVolPath,
+  )
   const backupInsufficient =
     backupBytes > 0 && selectedVol != null && backupBytes + TWO_GIB > selectedVol.free_bytes
   const backupMissingVol = backupBytes > 0 && !selectedVol
@@ -77,7 +79,7 @@ export function FloatingDock({
 
   useEffect(() => {
     if (!popoverOpen) return
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setPopoverOpen(false)
       }
@@ -85,10 +87,10 @@ export function FloatingDock({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setPopoverOpen(false)
     }
-    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
     return () => {
-      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
   }, [popoverOpen])
@@ -98,16 +100,7 @@ export function FloatingDock({
       onBackupRootChange('')
       return
     }
-    const cleanVol = volPath.replace(/\/+$/, '')
-    const cleanSub = subdir.trim().replace(/^\/+|\/+$/g, '')
-    onBackupRootChange(cleanSub ? `${cleanVol}/${cleanSub}` : cleanVol)
-  }
-
-  const handleSubdirChange = (nextSub: string) => {
-    if (!selectedVol) return
-    const cleanVol = selectedVol.path.replace(/\/+$/, '')
-    const cleanSub = nextSub.replace(/^\/+/, '')
-    onBackupRootChange(cleanSub ? `${cleanVol}/${cleanSub}` : cleanVol)
+    onBackupRootChange(volPath.replace(/\/+$/, ''))
   }
 
   const volShortName = selectedVol
@@ -194,7 +187,7 @@ export function FloatingDock({
                       ? 'border-violet-500/45 bg-violet-500/15 text-violet-100 hover:bg-violet-500/22'
                       : 'border-zinc-700/80 bg-zinc-900/90 text-zinc-300 hover:bg-zinc-800 hover:text-white',
                 )}
-                title="点击设置外置冷备目标卷与归档子目录"
+                title="点击选择外置冷备目标卷"
               >
                 <HardDrive className="h-3.5 w-3.5 shrink-0 opacity-85" />
                 <span className="max-w-[120px] truncate">
@@ -221,11 +214,17 @@ export function FloatingDock({
               {popoverOpen && (
                 <div className="absolute bottom-[calc(100%+10px)] right-0 w-80 rounded-xl border border-zinc-700 bg-zinc-900 p-3.5 shadow-2xl space-y-3 z-50">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-white">外置冷备目标卷与目录</span>
+                    <span className="text-xs font-semibold text-white">外置冷备目标卷</span>
                     <Badge variant={backupInsufficient ? 'danger' : 'purple'} className="tabular-nums">
                       需备 {formatBytes(backupBytes)}
                     </Badge>
                   </div>
+
+                  {backupRoot && !selectedVol && (
+                    <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200 break-all">
+                      当前配置路径未挂载：<code className="font-mono">{backupRoot}</code>
+                    </div>
+                  )}
 
                   <div className="space-y-1.5 max-h-44 overflow-y-auto">
                     {volumes.length === 0 ? (
@@ -277,17 +276,11 @@ export function FloatingDock({
 
                   {selectedVol && (
                     <div className="space-y-2 pt-1 border-t border-zinc-800">
-                      <div className="space-y-1">
-                        <label className="text-[11px] text-zinc-400 block truncate" title={backupRoot}>
-                          归档子目录（可选，最终：<span className="font-mono text-zinc-200">{backupRoot}</span>）
-                        </label>
-                        <Input
-                          value={subdir}
-                          onChange={(e) => handleSubdirChange(e.target.value)}
-                          placeholder="留空存根目录，或输入如 disklens-backup"
-                          className="h-8 font-mono text-xs"
-                        />
-                      </div>
+                      {hasCustomSubdir && (
+                        <div className="text-[11px] text-zinc-400 truncate" title={backupRoot}>
+                          自定义归档路径：<code className="font-mono text-zinc-200">{backupRoot}</code>
+                        </div>
+                      )}
                       <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
                         <div
                           className={cn(
@@ -305,6 +298,10 @@ export function FloatingDock({
                       </div>
                     </div>
                   )}
+
+                  <div className="pt-2 border-t border-zinc-800/80 text-[11px] text-zinc-400">
+                    执行冷备时将在所选卷下自动创建带时间戳的归档目录
+                  </div>
                 </div>
               )}
             </div>

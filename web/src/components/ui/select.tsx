@@ -68,7 +68,7 @@ export function Select({ value, defaultValue = '', onValueChange, children }: Se
 
   React.useEffect(() => {
     if (!open) return
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node
       if (triggerRef.current?.contains(target)) return
       if (contentRef.current?.contains(target)) return
@@ -80,10 +80,10 @@ export function Select({ value, defaultValue = '', onValueChange, children }: Se
         triggerRef.current?.focus()
       }
     }
-    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
     return () => {
-      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
   }, [open])
@@ -159,7 +159,7 @@ export interface SelectContentProps extends React.HTMLAttributes<HTMLDivElement>
 
 export const SelectContent = React.forwardRef<HTMLDivElement, SelectContentProps>(
   ({ className, children, ...props }, ref) => {
-    const { open, triggerRef, contentRef } = useSelectContext()
+    const { open, setOpen, triggerRef, contentRef } = useSelectContext()
     const [coords, setCoords] = React.useState<{
       top?: number
       bottom?: number
@@ -174,21 +174,39 @@ export const SelectContent = React.forwardRef<HTMLDivElement, SelectContentProps
       const rect = trigger.getBoundingClientRect()
       const vw = window.innerWidth
       const vh = window.innerHeight
+      if (rect.bottom < 0 || rect.top > vh) {
+        setOpen(false)
+        return
+      }
       const spaceBelow = vh - rect.bottom - 12
       const spaceAbove = rect.top - 12
       const flipUp = spaceBelow < 180 && spaceAbove > spaceBelow
       const minWidth = Math.max(rect.width, 144)
-      const left = Math.max(8, Math.min(rect.left, vw - minWidth - 8))
+      const measuredWidth = Math.max(minWidth, contentRef.current?.offsetWidth ?? 0)
+      const left = Math.max(8, Math.min(rect.left, vw - measuredWidth - 8))
       const maxHeight = Math.min(288, Math.max(120, flipUp ? spaceAbove : spaceBelow))
 
-      setCoords({
-        top: flipUp ? undefined : rect.bottom + 4,
-        bottom: flipUp ? vh - rect.top + 4 : undefined,
-        left,
-        minWidth,
-        maxHeight,
+      setCoords((prev) => {
+        const next = {
+          top: flipUp ? undefined : rect.bottom + 4,
+          bottom: flipUp ? vh - rect.top + 4 : undefined,
+          left,
+          minWidth,
+          maxHeight,
+        }
+        if (
+          prev &&
+          prev.top === next.top &&
+          prev.bottom === next.bottom &&
+          prev.left === next.left &&
+          prev.minWidth === next.minWidth &&
+          prev.maxHeight === next.maxHeight
+        ) {
+          return prev
+        }
+        return next
       })
-    }, [triggerRef])
+    }, [contentRef, setOpen, triggerRef])
 
     React.useLayoutEffect(() => {
       if (!open) {
@@ -203,6 +221,23 @@ export const SelectContent = React.forwardRef<HTMLDivElement, SelectContentProps
         window.removeEventListener('resize', updatePosition)
       }
     }, [open, updatePosition])
+
+    const hasCoords = coords !== null
+    React.useLayoutEffect(() => {
+      if (!open || !hasCoords) return
+      const content = contentRef.current
+      const trigger = triggerRef.current
+      if (!content || !trigger) return
+      const rect = trigger.getBoundingClientRect()
+      const vw = window.innerWidth
+      const minWidth = Math.max(rect.width, 144)
+      const measuredWidth = Math.max(minWidth, content.offsetWidth)
+      const clampedLeft = Math.max(8, Math.min(rect.left, vw - measuredWidth - 8))
+      setCoords((prev) => {
+        if (!prev || prev.left === clampedLeft) return prev
+        return { ...prev, left: clampedLeft }
+      })
+    }, [open, hasCoords, children, contentRef, triggerRef])
 
     const mergedRef = React.useCallback(
       (node: HTMLDivElement | null) => {

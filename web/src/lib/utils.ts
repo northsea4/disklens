@@ -56,27 +56,20 @@ export function isExfatLike(fs: string | undefined): boolean {
 
 export function findMatchingVolume(volumes: DiskUsage[], backupRoot: string): DiskUsage | undefined {
   const trimmed = backupRoot.trim().replace(/\/+$/, '')
-  if (!trimmed) return undefined
+  if (!trimmed || trimmed.split('/').includes('..')) return undefined
   let best: DiskUsage | undefined
+  let bestLen = -1
   for (const v of volumes) {
     const vp = v.path.replace(/\/+$/, '')
+    if (!vp) continue
     if (trimmed === vp || trimmed.startsWith(`${vp}/`)) {
-      if (!best || vp.length > best.path.length) {
+      if (vp.length > bestLen) {
         best = v
+        bestLen = vp.length
       }
     }
   }
   return best
-}
-
-export function extractBackupSubdir(volPath: string, backupRoot: string): string {
-  const vp = volPath.replace(/\/+$/, '')
-  const trimmed = backupRoot.trim().replace(/\/+$/, '')
-  if (trimmed === vp) return ''
-  if (trimmed.startsWith(`${vp}/`)) {
-    return trimmed.slice(vp.length + 1)
-  }
-  return ''
 }
 
 export function volumeDisplayName(path: string): string {
