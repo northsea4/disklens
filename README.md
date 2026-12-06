@@ -16,7 +16,7 @@
 brew install northsea4/tap/disklens
 ```
 
-（需先发布带 `v*` tag 的 GitHub Release，并配置 `northsea4/homebrew-tap` 仓库与 `HOMEBREW_TAP_GITHUB_TOKEN` Secret，详见 `.github/workflows/release.yml` 与 `.goreleaser.yaml`。）
+（Homebrew 发布为可选项：推送 `v*` tag 触发 Release 时，未配置 `HOMEBREW_TAP_GITHUB_TOKEN` Secret 会仅发布 GitHub Release 并自动跳过 Homebrew Tap 推送；如需启用，需准备 `northsea4/homebrew-tap` 仓库并配置该 Secret，详见 `.github/workflows/release.yml` 与 `.goreleaser.yaml`。）
 
 ### 源码构建与本机安装
 
