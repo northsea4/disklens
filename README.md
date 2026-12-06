@@ -1,24 +1,161 @@
 # disklens
 
-开源、Agent-Native、人机共审、支持外置盘无损冷备与多轮渐进清理的 macOS 深度磁盘治理工具。
+面向 macOS 的开源深度磁盘透视与人机共审安全清理工具。
 
-- **看清再动**：Go + CGO 调用 macOS 原生 `getattrlistbulk()` 多线程扫描（几十秒扫完数百万文件），APFS 物理块统计（`ATTR_FILE_ALLOCSIZE`）+ 硬链接 inode 去重 + `fstat(st_dev)` 严防跨挂载。
-- **70% 避坑规则 + 30% Agent 语义取证**：内置重下成本分层（`zero`/`low`/`high`/`irreplaceable`）与 `preserve` 保护白名单（自动保住 `~/.gradle/gradle.properties`、`modules-2`、JetBrains 插件包等）；未命中规则的不明大户可导出脱敏 `dossier` 交由任意 AI Agent 验明正身并持久化至 `findings.json`。
-- **排除不失明 & 多快照趋势**：支持 `Review Ignore`（精确 / Glob / 规则 ID）与 `Bloat Watchdog` 膨胀唤醒阈值，以及独立的 `Scan Exclude` 扫描跳过列表；每次扫描存为 `.json.gz` 历史快照并自动计算 `Growth Delta`。
-- **嵌入式 Web 审核看板 & 局域网手机扫码**：React + Vite + Tailwind CSS + shadcn/ui 看板通过 `//go:embed` 打入单二进制，支持 `--lan` 一次性随机 Token + 终端二维码手机审批；Web 端与 AI 严禁直接删文件。
-- **事务级安全执行**：默认 `--dry-run`；硬编码 `Redline` 红线路径 + 符号链接不穿透拦截；冷备自动按外置盘 FS 适配（exFAT 强制 BSD `tar` 无损归档 + `tar -tf` 完整性校验 + SHA-256 + `manifest.json` + 一键 `restore.sh`）；标准移除统一调用 Objective-C Foundation `NSFileManager.trashItemAtURL`（支持 Finder「放回原处」）；官方 CLI 直清严格白名单校验并强制提示「不进废纸篓」。
+采用 **「AI 取证 + 人类审核 + 终端确认执行」** 三权分立模型：Web 看板与 AI 只做只读分析与计划编制，真正的文件冷备或清理只在终端由你显式确认后执行。
 
-## 安装与构建
+## 核心特性
 
-### Homebrew（macOS 推荐）
+- **高速精准扫描**：基于 macOS 原生 `getattrlistbulk()` 多线程扫描，按 APFS 真实物理块占用统计，自动去重硬链接并严防跨挂载误扫。
+- **内置规则 + AI 语义取证**：内置重下成本分层（`zero` / `low` / `high` / `irreplaceable`）与保护白名单；未命中的大体积目录可导出脱敏取证包（`dossier`），交由任意 AI Agent 分析并回写结论。
+- **排除不失明 & 趋势追踪**：`Review Ignore` 隐藏已审目录但继续统计真实体积，支持膨胀唤醒阈值（Bloat Watchdog）；每次扫描保存压缩快照并自动计算体积增长（Growth Delta）。
+- **内置 Web 审核看板 & 手机扫码**：单二进制内嵌 Web 界面，支持 `--lan` 生成一次性随机令牌与终端二维码手机审批；看板仅生成清理计划，无任何删除接口。
+- **事务级安全执行**：默认 `--dry-run` 只读预演；内置红线路径与防符号链接穿透拦截；支持外置盘无损冷备（exFAT 自动 BSD `tar` 归档 + SHA-256 校验 + 一键 `restore.sh`）、标准废纸篓移除（支持 Finder「放回原处」）及官方 CLI 白名单直清。
+
+## 安装
+
+### Homebrew（推荐）
 
 ```bash
-brew install northsea4/tap/disklens
+brew install --cask northsea4/tap/disklens
 ```
 
-（Homebrew 发布为可选项：推送 `v*` tag 触发 Release 时，未配置 `HOMEBREW_TAP_GITHUB_TOKEN` Secret 会仅发布 GitHub Release 并自动跳过 Homebrew Tap 推送；如需启用，需准备 `northsea4/homebrew-tap` 仓库并配置该 Secret，详见 `.github/workflows/release.yml` 与 `.goreleaser.yaml`。）
+### GitHub Releases 预编译包
 
-### 源码构建与本机安装
+从 [Releases](https://github.com/northsea4/disklens/releases) 下载对应架构压缩包（Apple Silicon 选 `darwin_arm64`，Intel 选 `darwin_amd64`），解压后将 `disklens` 放入 `PATH`（例如 `/usr/local/bin` 或 `~/.local/bin`）。
+
+安装后可验证版本：
+
+```bash
+disklens --version
+```
+
+> **权限提示**：如需完整扫描 `~/Library` 等受保护目录，建议在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中为当前终端授权。
+
+## 快速开始（5 步标准流程）
+
+### 1. 只读扫描并查看现状
+
+```bash
+disklens scan
+disklens status
+```
+
+### 2. 导出脱敏取证包并回写 AI 结论（可选）
+
+将未被内置规则覆盖的不明大户脱敏导出，交由 AI Agent 识别后导入结论：
+
+```bash
+disklens dossier --top 25 --min-mb 200 --redact -o /tmp/dossier.json
+disklens import-findings /tmp/findings.json
+```
+
+### 3. 管理审核忽略与膨胀唤醒（可选）
+
+暂不清理但仍需持续跟踪体积的目录，可加入审核忽略并设置唤醒阈值：
+
+```bash
+disklens ignore add "~/dev/example-db/data" --reason "本地业务库" --warn-above-gb 30 --warn-growth-gb 5
+disklens ignore list
+```
+
+### 4. 启动 Web 审核看板并保存清理计划
+
+```bash
+# 本机浏览器审核
+disklens serve
+
+# 或局域网手机扫码审核（生成一次性随机令牌与二维码）
+disklens serve --lan
+```
+
+在看板中勾选处理策略（废纸篓 / 外置盘冷备后清 / 保留）并点击「直接保存到电脑」，生成清理计划 `plan.json`。
+
+### 5. 终端预演与确认执行
+
+```bash
+# 只读预演（默认 --dry-run，逐项校验红线、外置盘余量与运行中进程）
+disklens apply
+
+# 确认无误后正式执行
+disklens apply --apply
+```
+
+## 常用命令速查
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `disklens scan` | 只读扫描磁盘并保存压缩历史快照 |
+| `disklens status` | 查看最新快照概览、空间变化与待审大户 |
+| `disklens dossier` | 导出未覆盖大户的脱敏取证包供 AI Agent 分析 |
+| `disklens import-findings <file>` | 导入 AI Agent 生成的语义取证结论 |
+| `disklens ignore <add\|list\|rm>` | 管理审核忽略规则与膨胀唤醒阈值 |
+| `disklens serve [--lan] [--port 8765]` | 启动内置 Web 审核看板（只读审核并保存计划） |
+| `disklens apply [plan.json] [--apply]` | 预演校验或安全执行已保存的清理计划 |
+
+运行 `disklens --help` 或 `disklens <命令> --help` 查看完整参数。
+
+## 配合 AI Agent 使用（Agent Skill）
+
+如果你使用 **Claude Code、Codex、Cursor、Antigravity** 等 AI 工具，可以安装内置的 [disklens Skill](skills/disklens/SKILL.md)，让 AI 直接按安全规范协助你扫描磁盘、识别未知大目录并生成清理计划。
+
+> **前提**：请先完成上方的 `disklens` CLI 安装（`disklens --version` 可正常运行）。
+
+### 安装 Skill
+
+#### 方式一：使用 `npx skills` 一键安装（推荐）
+
+无需克隆仓库，直接运行并按提示选择你使用的 AI 工具即可全局安装：
+
+```bash
+npx skills add northsea4/disklens --skill disklens -g
+```
+
+后续可通过 `npx skills update` 更新。
+
+#### 方式二：无 Node.js 环境直接下载
+
+```bash
+mkdir -p ~/.agents/skills/disklens
+curl -fsSL https://raw.githubusercontent.com/northsea4/disklens/main/skills/disklens/SKILL.md \
+  -o ~/.agents/skills/disklens/SKILL.md
+```
+
+如果你的 AI 工具使用独立技能目录，可将 `SKILL.md` 复制到对应路径（如 `~/.claude/skills/disklens/SKILL.md`、`~/.codex/skills/disklens/SKILL.md` 或 `~/.cursor/skills/disklens/SKILL.md`）。
+
+### 使用方式与提示词示例
+
+安装完成后，在 AI 工具中直接用自然语言发起对话即可。Agent 会自动遵循 **只读分析 → 导出脱敏取证包 → 人工审核 → 预演确认** 流程，未经你明确书面同意不会执行删除。
+
+可直接复制以下提示词使用：
+
+- **首次完整磁盘体检 + Web 看板审核（最常用）**
+  ```text
+  用 disklens 帮我做一次完整的 macOS 磁盘体检：先扫描并汇总占用最高的目录，对未识别的大目录导出脱敏 dossier 分析并导入 findings，然后启动 Web 审核看板让我勾选清理计划，不要擅自执行删除。
+  ```
+  > 如需用手机扫码审核，可在句末补一句「开启 `--lan` 局域网手机扫码」。
+
+- **排查最近磁盘突然变满的原因**
+  ```text
+  我 Mac 最近可用空间掉得很快，用 disklens 扫一下并结合历史快照对比哪些目录增长最多，按重下成本帮我分出“可放心清的缓存”和“必须保留或先冷备的数据”。
+  ```
+
+- **逐个识别看不懂的大目录**
+  ```text
+  用 disklens 导出超过 200MB 的未知目录脱敏取证包，逐条告诉我它们属于什么应用、清理后有什么影响，分析完把结论导入 findings。
+  ```
+
+- **暂不清理但开启膨胀监控**
+  ```text
+  用 disklens 把 ~/dev/example-db/data 加入审核忽略，备注“本地业务库”，并设置体积超过 30GB 或单次增长超过 5GB 时重新提醒我。
+  ```
+
+- **在看板勾选完毕后，做终端安全预演**
+  ```text
+  我已经在 Web 审核看板保存好清理计划了，先用 disklens 做一次 dry-run 预演，把每项的清理方式、外置盘冷备空间和风险提示列给我看；在我明确回复“确认执行”前不要加 --apply。
+  ```
+
+## 源码构建与开发
 
 依赖：Go 1.24+（需开启 CGO 与 Xcode Command Line Tools）、Node.js 20+、`pnpm` 10+。
 
@@ -26,59 +163,35 @@ brew install northsea4/tap/disklens
 git clone https://github.com/northsea4/disklens.git
 cd disklens
 
-# 构建单二进制至 ./bin/disklens（自动构建 web/ 前端并嵌入）
+# 查看全部可用 Make 命令
+make
+
+# 构建前端并编译单二进制至 ./bin/disklens
 make build
 
-# 安装稳定副本到 ~/.local/bin/disklens（可通过 INSTALL_DIR=/usr/local/bin 覆盖）
+# 安装到 ~/.local/bin/disklens（可通过 INSTALL_DIR=/usr/local/bin 覆盖）
 make install
 
-# 或开发期软链到 ~/.local/bin/disklens（后续 make build / make build-go 自动生效）
+# 或开发期软链到 ~/.local/bin/disklens（后续重新构建自动生效）
 make link
+
+# 运行测试与静态检查
+make test
+CGO_ENABLED=1 go vet ./...
+CGO_ENABLED=1 go test -race ./...
 
 # 卸载
 make uninstall
 ```
 
-## 5 步标准使用流程
-
-```bash
-# 1. 只读扫描并保存压缩快照
-./bin/disklens scan
-./bin/disklens status
-
-# 2. 导出脱敏取证包交由 AI Agent 分析并回写语义结论
-./bin/disklens dossier --top 25 --min-mb 200 --redact -o /tmp/dossier.json
-./bin/disklens import-findings /tmp/findings.json
-
-# 3. 管理审核忽略与膨胀唤醒（仍统计真实体积）
-./bin/disklens ignore add "~/dev/example-db/data" --reason "本地业务库" --warn-above-gb 30 --warn-growth-gb 5
-./bin/disklens ignore list
-
-# 4. 启动 Web 审核看板（--lan 支持局域网手机扫码，仅保存 plan.json）
-./bin/disklens serve --lan
-
-# 5. 终端预演与确认执行 Cleanup Plan
-./bin/disklens apply            # 默认 --dry-run，只读逐项校验
-./bin/disklens apply --apply    # 交互式确认后执行冷备 / 废纸篓 / 白名单直清
-```
-
-## Agent Skill 集成
-
-仓库内置标准 Agent 技能描述：[skills/disklens/SKILL.md](skills/disklens/SKILL.md)，可直接链接或复制到 Claude Code / Codex / Antigravity / Cursor 的技能目录中使用：
-
-```bash
-mkdir -p ~/.agents/skills
-ln -s "$(pwd)/skills/disklens" ~/.agents/skills/disklens
-```
-
-## 测试与架构文档
-
-```bash
-CGO_ENABLED=1 go vet ./...
-CGO_ENABLED=1 go test -race ./...
-```
+## 相关文档
 
 - 领域术语表：[GLOSSARY.md](GLOSSARY.md)
 - 总体架构：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 架构决策记录：[docs/adr/](docs/adr/)
-- 里程碑需求与工单：[`.scratch/`](.scratch/)（详见 [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)）
+- 里程碑与工单：[`.scratch/`](.scratch/)（详见 [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)）
+- 发版与 Homebrew Tap 配置：[`.goreleaser.yaml`](.goreleaser.yaml)（推送 `v*` tag 时若已配置 `HOMEBREW_TAP_GITHUB_TOKEN` 将自动同步至 `northsea4/homebrew-tap`，未配置时仅发布 GitHub Release）
+
+## 许可证
+
+本项目基于 [GNU AGPLv3](LICENSE) 开源。
