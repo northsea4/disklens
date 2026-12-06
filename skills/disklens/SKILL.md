@@ -37,9 +37,9 @@ disklens import-findings /tmp/disklens-findings.json
 ```json
 [
   {
-    "path": "~/dev/MAMP/db",
-    "title": "MAMP 本地 MySQL 数据库",
-    "owner_app": "MAMP",
+    "path": "~/dev/example-db/data",
+    "title": "本地开发数据库数据目录",
+    "owner_app": "MySQL",
     "category": "本地开发数据库",
     "risk": "backup",
     "re_download_cost": "irreplaceable",

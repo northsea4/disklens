@@ -138,7 +138,7 @@ export function IgnoreDialog({ target, onClose, onSave }: IgnoreDialogProps) {
             <Input
               value={match}
               onChange={(e) => setMatch(e.target.value)}
-              placeholder="~/dev/MAMP/db 或 ~/dev/**/node_modules"
+              placeholder="~/dev/example-db/data 或 ~/dev/**/node_modules"
               className="font-mono text-xs"
             />
           </div>

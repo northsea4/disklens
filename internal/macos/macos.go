@@ -290,8 +290,7 @@ func DetectRunningApps() []string {
 		"xcode":              "Xcode",
 		"orbstack":           "OrbStack",
 		"docker":             "Docker",
-		"mysqld":             "MySQL/MAMP",
-		"ego lite":           "ego lite",
+		"mysqld":             "MySQL",
 		"gradle":             "Gradle",
 	}
 	found := make(map[string]bool)

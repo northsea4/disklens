@@ -10,7 +10,7 @@ func TestIgnoreMatchAndWatchdog(t *testing.T) {
 	home := "/Users/alice"
 	cfg := DefaultConfig()
 	if err := cfg.AddIgnore(IgnoreRule{
-		Match:        "~/dev/MAMP/db",
+		Match:        "~/dev/example-db/data",
 		Type:         MatchExact,
 		Reason:       "local db",
 		WarnAboveGB:  25,
@@ -32,12 +32,12 @@ func TestIgnoreMatchAndWatchdog(t *testing.T) {
 	}
 
 	// Exact match under threshold -> ignored without wake
-	r, wake := cfg.MatchIgnore(home, "~/dev/MAMP/db", "x", 20<<30, 1<<30)
+	r, wake := cfg.MatchIgnore(home, "~/dev/example-db/data", "x", 20<<30, 1<<30)
 	if r == nil || wake != "" {
 		t.Fatalf("expected silent ignore, got rule=%v wake=%q", r, wake)
 	}
 	// Exact match over threshold -> ignored WITH wake reason
-	r, wake = cfg.MatchIgnore(home, "/Users/alice/dev/MAMP/db", "x", 26<<30, 4<<30)
+	r, wake = cfg.MatchIgnore(home, "/Users/alice/dev/example-db/data", "x", 26<<30, 4<<30)
 	if r == nil || wake == "" {
 		t.Fatalf("expected watchdog wake reason, got rule=%v wake=%q", r, wake)
 	}

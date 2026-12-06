@@ -281,7 +281,7 @@ func isActionableGranularity(home, p string) bool {
 	if actionableParents[parent] {
 		return true
 	}
-	// Also depth-2 under ~/dev (e.g., ~/dev/MAMP/db)
+	// Also depth-2 under ~/dev (e.g., ~/dev/example-db/data)
 	devPrefix := filepath.Join(home, "dev") + "/"
 	if strings.HasPrefix(p, devPrefix) {
 		rest := p[len(devPrefix):]

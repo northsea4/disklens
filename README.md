@@ -45,7 +45,7 @@ brew install --build-from-source ./Formula/disklens.rb   # 若自建 Tap: brew i
 ./bin/disklens import-findings /tmp/findings.json
 
 # 3. 管理审核忽略与膨胀唤醒（仍统计真实体积）
-./bin/disklens ignore add "~/dev/MAMP/db" --reason "本地业务库" --warn-above-gb 30 --warn-growth-gb 5
+./bin/disklens ignore add "~/dev/example-db/data" --reason "本地业务库" --warn-above-gb 30 --warn-growth-gb 5
 ./bin/disklens ignore list
 
 # 4. 启动 Web 审核看板（--lan 支持局域网手机扫码，仅保存 plan.json）

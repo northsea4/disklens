@@ -4,7 +4,7 @@ Status: resolved
 
 ## 背景
 
-`internal/dossier/dossier.go:310-368` 的 `MergeFindings` 在合并新增 **Agent Finding** 生成 **Review Item** 时，未调用 `config.MatchIgnore`，也未在合并末尾按 `PhysBytes` 降序重排。导致用户对 Agent 识别目录（如 `~/dev/MAMP/db`）设置的 **Review Ignore** 与 **Bloat Watchdog** 失效，且 `status` Top 12 展示错位。
+`internal/dossier/dossier.go:310-368` 的 `MergeFindings` 在合并新增 **Agent Finding** 生成 **Review Item** 时，未调用 `config.MatchIgnore`，也未在合并末尾按 `PhysBytes` 降序重排。导致用户对 Agent 识别目录（如 `~/dev/example-db/data`）设置的 **Review Ignore** 与 **Bloat Watchdog** 失效，且 `status` Top 12 展示错位。
 
 ## 任务要求
 

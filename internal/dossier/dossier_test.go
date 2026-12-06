@@ -22,8 +22,8 @@ func TestSaveFindingsRefusesCorruptedFile(t *testing.T) {
 
 	err := SaveFindings(dataDir, []Finding{
 		{
-			Path:  "~/dev/MAMP/db",
-			Title: "MAMP MySQL Data",
+			Path:  "~/dev/example-db/data",
+			Title: "Example Local DB Data",
 		},
 	})
 	if err == nil {
@@ -62,7 +62,7 @@ func TestSaveFindingsMergesCleanly(t *testing.T) {
 
 func TestMergeFindingsIgnoreWatchdogAndSort(t *testing.T) {
 	home := "/Users/alice"
-	mampPath := filepath.Join(home, "dev/MAMP/db")
+	dbPath := filepath.Join(home, "dev/example-db/data")
 	smallCachePath := filepath.Join(home, "dev/small/cache")
 	unignoredPath := filepath.Join(home, "dev/big/data")
 	orphanPath := filepath.Join(home, "Library/Application Support/OldOrphan")
@@ -71,7 +71,7 @@ func TestMergeFindingsIgnoreWatchdogAndSort(t *testing.T) {
 		System: macos.SystemContext{HomeDir: home},
 		Scan: scanner.ScanResult{
 			Dirs: []scanner.DirEntry{
-				{Path: mampPath, Phys: 28 << 30, Files: 420, MTime: 1700000000},
+				{Path: dbPath, Phys: 28 << 30, Files: 420, MTime: 1700000000},
 				{Path: smallCachePath, Phys: 1 << 30, Files: 50, MTime: 1700000000},
 				{Path: unignoredPath, Phys: 15 << 30, Files: 900, MTime: 1700000000},
 				{Path: orphanPath, Phys: 5 << 30, Files: 80, MTime: 1700000000},
@@ -79,7 +79,7 @@ func TestMergeFindingsIgnoreWatchdogAndSort(t *testing.T) {
 		},
 	}
 	deltas := map[string]int64{
-		mampPath:       4 << 30,
+		dbPath:         4 << 30,
 		smallCachePath: 100 << 20,
 		unignoredPath:  2 << 30,
 		orphanPath:     0,
@@ -87,7 +87,7 @@ func TestMergeFindingsIgnoreWatchdogAndSort(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	if err := cfg.AddIgnore(config.IgnoreRule{
-		Match:        "~/dev/MAMP/db",
+		Match:        "~/dev/example-db/data",
 		Type:         config.MatchExact,
 		Reason:       "local dev db",
 		WarnAboveGB:  25,
@@ -140,9 +140,9 @@ func TestMergeFindingsIgnoreWatchdogAndSort(t *testing.T) {
 	}
 
 	cached := map[string]Finding{
-		"~/dev/MAMP/db": {
-			Path:              "~/dev/MAMP/db",
-			Title:             "MAMP MySQL Database",
+		"~/dev/example-db/data": {
+			Path:              "~/dev/example-db/data",
+			Title:             "Local MySQL Database",
 			Category:          "本地数据库",
 			Risk:              "backup",
 			ReDownloadCost:    "irreplaceable",
@@ -199,9 +199,9 @@ func TestMergeFindingsIgnoreWatchdogAndSort(t *testing.T) {
 		byPath[it.DisplayPath] = it
 	}
 
-	mamp := byPath["~/dev/MAMP/db"]
-	if !mamp.Ignored || mamp.IgnoreRule != "~/dev/MAMP/db" || mamp.IgnoreReason != "local dev db" || mamp.WakeReason == "" {
-		t.Fatalf("expected MAMP to be ignored with bloat watchdog wake reason, got %+v", mamp)
+	dbItem := byPath["~/dev/example-db/data"]
+	if !dbItem.Ignored || dbItem.IgnoreRule != "~/dev/example-db/data" || dbItem.IgnoreReason != "local dev db" || dbItem.WakeReason == "" {
+		t.Fatalf("expected example-db to be ignored with bloat watchdog wake reason, got %+v", dbItem)
 	}
 
 	sc := byPath["~/dev/small/cache"]
