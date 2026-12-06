@@ -54,6 +54,8 @@ type Options struct {
 	Port       int
 	LAN        bool
 	Token      string // Optional fixed token (used in tests; random 128-bit hex when empty & LAN=true)
+	Version    string // Optional CLI app version exposed to Web UI
+	Commit     string // Optional CLI build commit exposed to Web UI
 
 	// OverviewFn optionally overrides live macOS system context collection (used in tests).
 	OverviewFn func(home string, latest *snapshot.Snapshot) macos.SystemContext
@@ -62,6 +64,8 @@ type Options struct {
 type OverviewResponse struct {
 	Hostname        string            `json:"hostname"`
 	HomeDir         string            `json:"home_dir"`
+	AppVersion      string            `json:"app_version,omitempty"`
+	AppCommit       string            `json:"app_commit,omitempty"`
 	RootDisk        macos.DiskUsage   `json:"root_disk"`
 	ExternalVolumes []macos.DiskUsage `json:"external_volumes"`
 	FDA             macos.FDAStatus   `json:"fda"`
@@ -463,6 +467,8 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, OverviewResponse{
 		Hostname:        sys.Hostname,
 		HomeDir:         sys.HomeDir,
+		AppVersion:      s.opts.Version,
+		AppCommit:       s.opts.Commit,
 		RootDisk:        sys.RootDisk,
 		ExternalVolumes: nonNilDisks(sys.ExternalVolumes),
 		FDA:             sys.FDA,

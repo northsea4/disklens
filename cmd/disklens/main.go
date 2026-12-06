@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,9 +29,124 @@ const gib = 1024.0 * 1024.0 * 1024.0
 
 var (
 	version     = "dev"
+	commit      = "none"
+	date        = "unknown"
 	flagConfig  string
 	flagDataDir string
 )
+
+type buildMeta struct {
+	Version string
+	Commit  string
+	Date    string
+}
+
+func resolveBuildMeta(ver, rev, built string, bi *debug.BuildInfo) buildMeta {
+	m := buildMeta{
+		Version: strings.TrimSpace(ver),
+		Commit:  strings.TrimSpace(rev),
+		Date:    strings.TrimSpace(built),
+	}
+	if m.Version == "" {
+		m.Version = "dev"
+	}
+	if m.Commit == "" {
+		m.Commit = "none"
+	}
+	if m.Date == "" {
+		m.Date = "unknown"
+	}
+	if bi != nil {
+		if m.Version == "dev" && isUsableModuleVersion(bi.Main.Version) {
+			m.Version = bi.Main.Version
+		}
+		var vcsRev, vcsTime string
+		var vcsDirty bool
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				vcsRev = s.Value
+			case "vcs.time":
+				vcsTime = s.Value
+			case "vcs.modified":
+				vcsDirty = s.Value == "true"
+			}
+		}
+		if m.Commit == "none" && vcsRev != "" {
+			if len(vcsRev) > 7 {
+				vcsRev = vcsRev[:7]
+			}
+			if vcsDirty {
+				vcsRev += "-dirty"
+			}
+			m.Commit = vcsRev
+		}
+		if m.Date == "unknown" && vcsTime != "" {
+			m.Date = vcsTime
+		}
+	}
+	return m
+}
+
+func isUsableModuleVersion(v string) bool {
+	if v == "" || v == "(devel)" || strings.HasSuffix(v, "+dirty") {
+		return false
+	}
+	// Ignore Go toolchain pseudo-versions (e.g. v0.0.0-20261206155216-d7c0376db55d or v0.1.1-0.2026...-abcdef123456)
+	// so local untagged builds stay cleanly labeled as "dev" instead of duplicating commit info.
+	if strings.HasPrefix(v, "v0.0.0-") {
+		return false
+	}
+	if idx := strings.LastIndex(v, "-"); idx > 0 && len(v)-idx-1 == 12 {
+		// Check for 12-hex revision suffix preceded by a 14-digit timestamp segment.
+		rest := v[:idx]
+		rev := v[idx+1:]
+		if isHexString(rev) {
+			if sep := strings.LastIndexAny(rest, "-."); sep >= 0 && len(rest)-sep-1 == 14 && isDigitString(rest[sep+1:]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isDigitString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func currentBuildMeta() buildMeta {
+	bi, _ := debug.ReadBuildInfo()
+	return resolveBuildMeta(version, commit, date, bi)
+}
+
+func formatVersionString(m buildMeta) string {
+	var parts []string
+	if m.Commit != "" && m.Commit != "none" {
+		parts = append(parts, "commit: "+m.Commit)
+	}
+	if m.Date != "" && m.Date != "unknown" {
+		parts = append(parts, "built: "+m.Date)
+	}
+	if len(parts) == 0 {
+		return m.Version
+	}
+	return fmt.Sprintf("%s (%s)", m.Version, strings.Join(parts, ", "))
+}
 
 func main() {
 	home, _ := os.UserHomeDir()
@@ -45,7 +162,7 @@ func newRootCmd(home string) *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:           "disklens",
 		Short:         "面向 macOS 的深度磁盘透视与人机共审安全清理工具",
-		Version:       version,
+		Version:       formatVersionString(currentBuildMeta()),
 		SilenceErrors: true,
 	}
 	rootCmd.PersistentFlags().StringVar(&flagConfig, "config", config.DefaultConfigPath(home), "config.yaml 配置文件路径")
@@ -474,12 +591,15 @@ func newServeCmd(home string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			meta := currentBuildMeta()
 			return server.ListenAndServe(ctx, server.Options{
 				ConfigPath: flagConfig,
 				DataDir:    flagDataDir,
 				HomeDir:    home,
 				Port:       port,
 				LAN:        lan,
+				Version:    meta.Version,
+				Commit:     meta.Commit,
 			}, os.Stdout)
 		},
 	}

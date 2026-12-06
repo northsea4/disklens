@@ -639,6 +639,19 @@ export default function App() {
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-bold tracking-tight text-white">disklens</h1>
+                {overview?.app_version && (
+                  <Badge
+                    variant="outline"
+                    className="font-mono font-normal text-[10px] px-1.5 py-0 text-zinc-400 border-zinc-700/80"
+                    title={
+                      overview.app_commit && overview.app_commit !== 'none'
+                        ? `commit: ${overview.app_commit}`
+                        : undefined
+                    }
+                  >
+                    {overview.app_version}
+                  </Badge>
+                )}
                 <Badge variant="safe" className="hidden sm:inline-flex">
                   <ShieldCheck className="h-3 w-3" />
                   <span>仅审核保存计划 · 无删除权限</span>

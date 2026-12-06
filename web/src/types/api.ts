@@ -23,6 +23,8 @@ export interface SnapshotMeta {
 export interface OverviewResponse {
   hostname: string
   home_dir: string
+  app_version?: string
+  app_commit?: string
   root_disk: DiskUsage
   external_volumes: DiskUsage[]
   fda: {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -136,5 +137,78 @@ func TestRootCmdChineseHelpAndVersion(t *testing.T) {
 		if !strings.Contains(subText, want) {
 			t.Fatalf("expected apply --help output to contain %q, got:\n%s", want, subText)
 		}
+	}
+
+	origVer, origCommit, origDate := version, commit, date
+	defer func() {
+		version, commit, date = origVer, origCommit, origDate
+	}()
+	version = "v0.1.0"
+	commit = "abc1234"
+	date = "2026-12-06T12:00:00Z"
+
+	for _, flag := range []string{"-v", "--version"} {
+		out.Reset()
+		rootVer := newRootCmd(t.TempDir())
+		rootVer.SetOut(&out)
+		rootVer.SetErr(&out)
+		rootVer.SetArgs([]string{flag})
+		if err := rootVer.Execute(); err != nil {
+			t.Fatalf("execute %s failed: %v", flag, err)
+		}
+		want := "disklens v0.1.0 (commit: abc1234, built: 2026-12-06T12:00:00Z)\n"
+		if out.String() != want {
+			t.Fatalf("unexpected %s output: got %q, want %q", flag, out.String(), want)
+		}
+	}
+}
+
+func TestResolveBuildMeta(t *testing.T) {
+	// 1. Explicit ldflags take precedence over ReadBuildInfo
+	bi := &debug.BuildInfo{
+		Main: debug.Module{Version: "v0.9.9"},
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "1234567890abcdef"},
+			{Key: "vcs.time", Value: "2026-01-01T00:00:00Z"},
+			{Key: "vcs.modified", Value: "true"},
+		},
+	}
+	got := resolveBuildMeta("v0.2.0", "deadbee", "2026-12-06T10:00:00Z", bi)
+	if got.Version != "v0.2.0" || got.Commit != "deadbee" || got.Date != "2026-12-06T10:00:00Z" {
+		t.Fatalf("expected ldflags precedence, got %+v", got)
+	}
+
+	// 2. Fallback to ReadBuildInfo when built via go install / go build without ldflags
+	got = resolveBuildMeta("dev", "none", "unknown", bi)
+	if got.Version != "v0.9.9" || got.Commit != "1234567-dirty" || got.Date != "2026-01-01T00:00:00Z" {
+		t.Fatalf("unexpected BuildInfo fallback: %+v", got)
+	}
+	if s := formatVersionString(got); s != "v0.9.9 (commit: 1234567-dirty, built: 2026-01-01T00:00:00Z)" {
+		t.Fatalf("unexpected formatted string: %q", s)
+	}
+
+	// 3. Ignore Go 1.24+ local pseudo-versions / +dirty module versions so dev stays concise
+	pseudoBI := &debug.BuildInfo{
+		Main: debug.Module{Version: "v0.0.0-20261206155216-d7c0376db55d+dirty"},
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "d7c0376db55d"},
+			{Key: "vcs.modified", Value: "true"},
+		},
+	}
+	got = resolveBuildMeta("dev", "none", "unknown", pseudoBI)
+	if got.Version != "dev" || got.Commit != "d7c0376-dirty" {
+		t.Fatalf("expected pseudo-version to remain dev, got %+v", got)
+	}
+	got = resolveBuildMeta("dev", "none", "unknown", &debug.BuildInfo{
+		Main: debug.Module{Version: "v0.1.1-0.20261206155216-d7c0376db55d"},
+	})
+	if got.Version != "dev" {
+		t.Fatalf("expected semver pseudo-version to remain dev, got %+v", got)
+	}
+
+	// 4. Minimal fallback when neither ldflags nor VCS info is present
+	got = resolveBuildMeta("dev", "none", "unknown", &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}})
+	if s := formatVersionString(got); s != "dev" {
+		t.Fatalf("expected plain dev fallback, got %q", s)
 	}
 }

@@ -18,7 +18,7 @@ builds:
       - CGO_ENABLED=1
       - CC=clang -arch arm64
     ldflags:
-      - -s -w -X main.version={{.Version}}
+      - -s -w -X main.version=v{{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
 
   - id: disklens-darwin-amd64
     main: ./cmd/disklens
@@ -31,7 +31,7 @@ builds:
       - CGO_ENABLED=1
       - CC=clang -arch x86_64
     ldflags:
-      - -s -w -X main.version={{.Version}}
+      - -s -w -X main.version=v{{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
 
 archives:
   - id: default

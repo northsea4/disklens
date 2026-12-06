@@ -76,6 +76,8 @@ func setupTestServerEnv(t *testing.T, lan bool) (http.Handler, string, string, s
 		DataDir:    dataDir,
 		HomeDir:    home,
 		LAN:        lan,
+		Version:    "v0.1.0-test",
+		Commit:     "abc1234",
 		OverviewFn: func(hm string, latest *snapshot.Snapshot) macos.SystemContext {
 			return macos.SystemContext{
 				Hostname: "test-mac",
@@ -284,6 +286,9 @@ func TestOverviewPlanLimitAndQR(t *testing.T) {
 	}
 	if len(ov.Snapshots) != 2 || len(ov.ExternalVolumes) != 1 || ov.LatestSnapshot == nil {
 		t.Fatalf("unexpected overview response: %+v", ov)
+	}
+	if ov.AppVersion != "v0.1.0-test" || ov.AppCommit != "abc1234" {
+		t.Fatalf("expected app version metadata in overview, got version=%q commit=%q", ov.AppVersion, ov.AppCommit)
 	}
 
 	// Plan > 2 MiB rejected with 413
