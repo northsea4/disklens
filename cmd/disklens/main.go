@@ -13,7 +13,9 @@ import (
 
 	"github.com/northsea4/disklens/internal/config"
 	"github.com/northsea4/disklens/internal/dossier"
+	"github.com/northsea4/disklens/internal/executor"
 	"github.com/northsea4/disklens/internal/macos"
+	"github.com/northsea4/disklens/internal/plan"
 	"github.com/northsea4/disklens/internal/rules"
 	"github.com/northsea4/disklens/internal/scanner"
 	"github.com/northsea4/disklens/internal/server"
@@ -44,6 +46,7 @@ func main() {
 		newImportFindingsCmd(),
 		newIgnoreCmd(),
 		newServeCmd(home),
+		newApplyCmd(home),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -393,4 +396,174 @@ func newServeCmd(home string) *cobra.Command {
 	cmd.Flags().BoolVar(&lan, "lan", false, "Listen on 0.0.0.0 with one-time random token and terminal QR code")
 	cmd.Flags().IntVar(&port, "port", 8765, "HTTP port to listen on")
 	return cmd
+}
+
+func newApplyCmd(home string) *cobra.Command {
+	var apply bool
+	var yes bool
+	var gzip bool
+	var backupRoot string
+
+	cmd := &cobra.Command{
+		Use:   "apply [plan.json]",
+		Short: "Validate (dry-run by default) or safely execute a Cleanup Plan",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(flagConfig)
+			if err != nil {
+				return err
+			}
+			var p *plan.Plan
+			var planPath string
+			if len(args) == 1 {
+				planPath = args[0]
+				raw, err := os.ReadFile(planPath)
+				if err != nil {
+					return err
+				}
+				var loaded plan.Plan
+				if err := json.Unmarshal(raw, &loaded); err != nil {
+					return fmt.Errorf("parse plan %s: %w", planPath, err)
+				}
+				p = &loaded
+			} else {
+				loaded, exists, err := plan.LoadPlan(flagDataDir)
+				if err != nil {
+					return err
+				}
+				if !exists {
+					return fmt.Errorf("no saved plan found at %s (review in `disklens serve` first)", plan.PlanPath(flagDataDir))
+				}
+				p = loaded
+				planPath = plan.PlanPath(flagDataDir)
+			}
+
+			effectiveBackupRoot := backupRoot
+			if effectiveBackupRoot == "" {
+				effectiveBackupRoot = p.BackupRoot
+			}
+			if effectiveBackupRoot == "" {
+				effectiveBackupRoot = cfg.BackupRoot
+			}
+
+			opts := executor.Options{
+				HomeDir:    home,
+				DataDir:    flagDataDir,
+				PlanPath:   planPath,
+				BackupRoot: effectiveBackupRoot,
+				Apply:      false,
+				Gzip:       gzip,
+				Out:        os.Stdout,
+			}
+
+			// Always run validation first
+			rep, err := executor.Validate(p, opts)
+			if err != nil {
+				return err
+			}
+
+			printPlanSummary(p, rep, effectiveBackupRoot)
+			if rep.HasErrors {
+				return fmt.Errorf("plan validation failed; resolve errors above before applying")
+			}
+
+			if !apply {
+				fmt.Println("\n[DRY-RUN] No files were modified or trashed. Re-run with `--apply` to execute.")
+				return nil
+			}
+
+			actionable := 0
+			for _, it := range p.Items {
+				if it.Action != plan.ActionKeep {
+					actionable++
+				}
+			}
+			if actionable == 0 {
+				fmt.Println("\nNothing to execute (all items are marked keep).")
+				return nil
+			}
+
+			if !yes {
+				fi, statErr := os.Stdin.Stat()
+				if statErr != nil || (fi.Mode()&os.ModeCharDevice) == 0 {
+					return fmt.Errorf("interactive terminal required for --apply confirmation (or pass --yes after explicit user approval)")
+				}
+				if !executor.ConfirmPrompt(os.Stdin, os.Stdout) {
+					fmt.Println("Aborted by user.")
+					return nil
+				}
+			}
+
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			opts.Apply = true
+			execRep, err := executor.Run(ctx, p, opts)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("\n[DONE] Executed %d action(s)", len(execRep.HistoryEntries))
+			if execRep.BackupSession != "" {
+				fmt.Printf(" · Cold backup session: %s", execRep.BackupSession)
+			}
+			fmt.Println()
+			for _, iss := range execRep.Issues {
+				if iss.Level == "error" {
+					fmt.Fprintf(os.Stderr, "  [ERROR] %s: %s\n", iss.ItemID, iss.Message)
+				}
+			}
+			if execRep.HasErrors {
+				return fmt.Errorf("one or more items failed during apply; see history.json and stderr")
+			}
+			fmt.Println("Updated history.json and pruned completed items from plan.json. Refresh `disklens serve` to see updated tabs.")
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&apply, "apply", false, "Actually execute cold backup, Trash moves, and whitelisted CLI commands (default is dry-run)")
+	cmd.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation prompt (use only after explicit confirmation)")
+	cmd.Flags().BoolVar(&gzip, "gzip", false, "Compress cold backup tar archives with gzip (.tar.gz)")
+	cmd.Flags().StringVar(&backupRoot, "backup-root", "", "Override external volume directory for Cold Backup")
+	return cmd
+}
+
+func printPlanSummary(p *plan.Plan, rep *executor.Report, backupRoot string) {
+	var trashCnt, backupCnt, cmdCnt int
+	var trashB, backupB, cmdB uint64
+	for _, it := range p.Items {
+		switch it.Action {
+		case plan.ActionTrash:
+			trashCnt++
+			trashB += it.PhysBytes
+		case plan.ActionBackupThenTrash:
+			backupCnt++
+			backupB += it.PhysBytes
+		case plan.ActionCommand:
+			cmdCnt++
+			cmdB += it.PhysBytes
+		}
+	}
+	fmt.Printf("Plan summary (%d entries):\n", len(p.Items))
+	fmt.Printf("  - Trash          : %d item(s) (%.2f GiB)\n", trashCnt, float64(trashB)/gib)
+	fmt.Printf("  - Cold Backup    : %d item(s) (%.2f GiB) -> %s\n", backupCnt, float64(backupB)/gib, backupRoot)
+	fmt.Printf("  - Direct CLI     : %d item(s) (%.2f GiB) [不进废纸篓]\n", cmdCnt, float64(cmdB)/gib)
+	for _, it := range p.Items {
+		if it.Action == plan.ActionKeep {
+			continue
+		}
+		fmt.Printf("    * [%-17s] %6.2f GiB  %s (%s)\n", it.Action, float64(it.PhysBytes)/gib, it.Title, it.DisplayPath)
+	}
+	if len(rep.Issues) > 0 {
+		fmt.Println("\nValidation checks:")
+		for _, iss := range rep.Issues {
+			tag := "WARN"
+			if iss.Level == "error" {
+				tag = "ERR "
+			}
+			if iss.ItemID != "" {
+				fmt.Printf("  [%s] (%s) %s\n", tag, iss.ItemID, iss.Message)
+			} else {
+				fmt.Printf("  [%s] %s\n", tag, iss.Message)
+			}
+		}
+	}
 }

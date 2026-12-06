@@ -8,6 +8,7 @@
 # Frontend build & deps
 web/node_modules/
 web/dist/
+web/*.tsbuildinfo
 internal/server/dist/*
 !internal/server/dist/.gitkeep
 

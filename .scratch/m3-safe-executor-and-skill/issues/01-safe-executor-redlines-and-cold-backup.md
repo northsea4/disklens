@@ -1,6 +1,6 @@
 # 01: 实现 internal/executor 红线拦截、冷备归档校验与白名单直清
 
-Status: ready-for-agent
+Status: resolved
 
 ## 目标
 
@@ -18,3 +18,7 @@ Status: ready-for-agent
 3. **Direct CLI Purge 白名单**：
    - 仅允许执行白名单内的官方维护命令（`docker builder prune -af && docker container prune -f`、`xcrun simctl delete unavailable`、`go clean -modcache`、`pnpm store prune`、`uv cache clean`、`brew cleanup -s`），执行前输出醒目「不进废纸篓」提示。
 4. 编写 `internal/executor/executor_test.go`：验证红线拦截、命令注入拦截、tmp 目录内模拟冷备打包 + 校验 + `restore.sh` 真实还原闭环（不污染真实废纸篓）。
+
+## Comments
+
+- 已实现 `internal/executor`：硬编码 `Redline`（含子目录保护前缀与父级符号链接防逃逸检测）、外置盘余量（`+2 GiB`）预检 + BSD `tar`（`.tar` / `--gzip` `.tar.gz`）打包 + `tar -tf`/`-tzf` 校验 + SHA-256 + 增量 `manifest.json` 与可执行 `restore.sh` + 原生 `macos.TrashItem` 移入废纸篓、以及严格无 shell 的命令白名单与「不进废纸篓」提醒；`internal/executor/executor_test.go` 已覆盖红线/符号链接拦截、命令注入拦截、冷备还原闭环与 dry-run 只读保障。
