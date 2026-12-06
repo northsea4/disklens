@@ -270,11 +270,13 @@ func newImportFindingsCmd() *cobra.Command {
 			}
 			var list []dossier.Finding
 			if err := json.Unmarshal(raw, &list); err != nil {
-				var wrapper dossier.FindingsFile
-				if err2 := json.Unmarshal(raw, &wrapper); err2 != nil {
-					return fmt.Errorf("parse findings json: %w", err)
+				var wrapper struct {
+					Findings *[]dossier.Finding `json:"findings"`
 				}
-				list = wrapper.Findings
+				if err2 := json.Unmarshal(raw, &wrapper); err2 != nil || wrapper.Findings == nil {
+					return fmt.Errorf("parse findings json: expected array or object with \"findings\" field: %w", err)
+				}
+				list = *wrapper.Findings
 			}
 			if err := dossier.SaveFindings(flagDataDir, list); err != nil {
 				return err

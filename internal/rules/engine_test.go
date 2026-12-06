@@ -203,4 +203,53 @@ func TestResolveRulePathsUsesSnapshotWithoutHostFS(t *testing.T) {
 	if !ok || iso.PhysBytes != 4<<30 {
 		t.Fatalf("expected custom-iso file glob rule to match from snapshot fileMap, got %+v (ok=%v)", iso, ok)
 	}
+
+	// ProjectRoots with trailing slash must still detect project artifacts
+	cfgSlash := config.DefaultConfig()
+	cfgSlash.ProjectRoots = []string{"~/dev/"}
+	artSnap := &snapshot.Snapshot{
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: home + "/dev/demo/node_modules", Phys: 300 << 20, Files: 100, MTime: 1700000000},
+			},
+		},
+	}
+	artItems, _ := Evaluate(artSnap, map[string]int64{}, cfgSlash, nil)
+	if len(artItems) != 1 || artItems[0].DisplayPath != "~/dev/demo/node_modules" {
+		t.Fatalf("expected trailing slash in ProjectRoots to detect node_modules, got %+v", artItems)
+	}
+
+	// ApplyIgnore must inspect secondary paths in multi-path items
+	cfgMulti := config.DefaultConfig()
+	if err := cfgMulti.AddIgnore(config.IgnoreRule{Match: "~/Library/Caches/Codex", Type: config.MatchExact}); err != nil {
+		t.Fatal(err)
+	}
+	multiItem := ReviewItem{
+		ID:          "codex-caches",
+		DisplayPath: "~/.cache/codex-runtimes (+2 项)",
+		Paths:       []string{"~/.cache/codex-runtimes", "~/Library/Caches/Codex", "~/.codex/.tmp"},
+		PhysBytes:   1 << 30,
+	}
+	ApplyIgnore(cfgMulti, home, &multiItem)
+	if !multiItem.Ignored || multiItem.IgnoreRule != "~/Library/Caches/Codex" {
+		t.Fatalf("expected ApplyIgnore to match secondary path ~/Library/Caches/Codex, got %+v", multiItem)
+	}
+
+	// Long orphan folder names sharing >28-char prefix must produce distinct IDs
+	longA := home + "/Library/Application Support/com.example.verylongcompanyname.product.alpha"
+	longB := home + "/Library/Application Support/com.example.verylongcompanyname.product.beta"
+	orphanSnap := &snapshot.Snapshot{
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: longA, Phys: 300 << 20, Files: 10},
+				{Path: longB, Phys: 250 << 20, Files: 10},
+			},
+		},
+	}
+	oItems, _ := Evaluate(orphanSnap, map[string]int64{}, config.DefaultConfig(), nil)
+	if len(oItems) != 2 || oItems[0].ID == oItems[1].ID {
+		t.Fatalf("expected distinct orphan IDs for long names, got %+v", oItems)
+	}
 }

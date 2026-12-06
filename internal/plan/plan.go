@@ -79,6 +79,30 @@ func HistoryPath(dataDir string) string {
 	return filepath.Join(dataDir, "history.json")
 }
 
+// ConcretePaths returns actionable path targets for a PlanEntry, excluding
+// CLI label strings and multi-item summary placeholders when Paths is omitted.
+func ConcretePaths(it PlanEntry) []string {
+	if len(it.Paths) > 0 {
+		out := make([]string, 0, len(it.Paths))
+		for _, p := range it.Paths {
+			if t := strings.TrimSpace(p); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	dp := strings.TrimSpace(it.DisplayPath)
+	if dp == "" || strings.HasPrefix(dp, "[CLI命令]") || isSummaryDisplayPath(dp) {
+		return nil
+	}
+	return []string{dp}
+}
+
+func isSummaryDisplayPath(dp string) bool {
+	idx := strings.LastIndex(dp, " (+")
+	return idx > 0 && strings.HasSuffix(dp, " 项)")
+}
+
 // ValidatePlan validates structural invariants and redline safety on a Cleanup Plan.
 func ValidatePlan(p *Plan) error {
 	if p == nil {
@@ -87,10 +111,15 @@ func ValidatePlan(p *Plan) error {
 	if p.Version == 0 {
 		p.Version = 1
 	}
+	seenIDs := make(map[string]bool, len(p.Items))
 	for i, it := range p.Items {
 		if strings.TrimSpace(it.ID) == "" {
 			return fmt.Errorf("plan item[%d] missing id", i)
 		}
+		if seenIDs[it.ID] {
+			return fmt.Errorf("duplicate plan item id %q", it.ID)
+		}
+		seenIDs[it.ID] = true
 		switch it.Action {
 		case ActionKeep, ActionBackupThenTrash, ActionTrash, ActionCommand:
 		default:
@@ -102,8 +131,10 @@ func ValidatePlan(p *Plan) error {
 		if it.Action == ActionCommand && strings.TrimSpace(it.Command) == "" {
 			return fmt.Errorf("command action for %q requires non-empty command", it.ID)
 		}
-		if (it.Action == ActionTrash || it.Action == ActionBackupThenTrash) && len(it.Paths) == 0 && strings.TrimSpace(it.DisplayPath) == "" {
-			return fmt.Errorf("item %q requires at least one path", it.ID)
+		if it.Action == ActionTrash || it.Action == ActionBackupThenTrash {
+			if len(ConcretePaths(it)) == 0 {
+				return fmt.Errorf("item %q requires at least one concrete path", it.ID)
+			}
 		}
 	}
 	return nil
@@ -196,9 +227,36 @@ func AppendHistory(dataDir string, entries []HistoryEntry) error {
 }
 
 func atomicWriteFile(target string, data []byte) error {
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, target)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

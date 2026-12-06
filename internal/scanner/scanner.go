@@ -158,7 +158,7 @@ func ScanMacOS(opts SystemScanOptions) (*ScanResult, error) {
 
 	exclSet := make(map[string]bool)
 	for _, ex := range opts.ScanExcludes {
-		exclSet[expandHome(home, ex)] = true
+		exclSet[filepath.Clean(expandHome(home, ex))] = true
 	}
 	// Always protect default macOS virtual/cloud mount traps unless explicitly removed
 	defaultSkips := []string{

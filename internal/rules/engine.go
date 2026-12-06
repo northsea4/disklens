@@ -325,7 +325,7 @@ func detectProjectArtifacts(home string, cfg *config.Config, dirMap map[string]s
 	}
 	var expRoots []string
 	for _, r := range roots {
-		expRoots = append(expRoots, expandHome(home, r))
+		expRoots = append(expRoots, filepath.Clean(expandHome(home, r)))
 	}
 
 	var candidates []scanner.DirEntry
@@ -472,8 +472,9 @@ func detectOrphanApps(home string, cfg *config.Config, snap *snapshot.Snapshot, 
 				title = fmt.Sprintf("疑似卸载残留: %s（Finder显示：%s）", rel, loc)
 			}
 			cPath := contractHome(home, p)
+			sum := sha256.Sum256([]byte(cPath))
 			it := ReviewItem{
-				ID:             "orphan-" + sanitizeID(filepath.Base(base)+"-"+rel),
+				ID:             fmt.Sprintf("orphan-%x-%s", sum[:4], sanitizeID(filepath.Base(base)+"-"+rel)),
 				RuleID:         "suspected-orphan",
 				Source:         "orphan",
 				Title:          title,
@@ -507,15 +508,28 @@ func ApplyIgnore(cfg *config.Config, home string, it *ReviewItem) {
 		it.WakeReason = ""
 		return
 	}
-	checkPath := it.DisplayPath
-	if len(it.Paths) > 0 {
-		checkPath = it.Paths[0]
+	cands := it.Paths
+	if len(cands) == 0 && it.DisplayPath != "" {
+		cands = []string{it.DisplayPath}
 	}
-	if r, wake := cfg.MatchIgnore(home, checkPath, it.RuleID, it.PhysBytes, it.DeltaBytes); r != nil {
+	var matchedRule *config.IgnoreRule
+	var matchedWake string
+	for _, p := range cands {
+		if r, wake := cfg.MatchIgnore(home, p, it.RuleID, it.PhysBytes, it.DeltaBytes); r != nil {
+			if matchedRule == nil || (matchedWake == "" && wake != "") {
+				matchedRule = r
+				matchedWake = wake
+			}
+			if wake != "" {
+				break
+			}
+		}
+	}
+	if matchedRule != nil {
 		it.Ignored = true
-		it.IgnoreRule = r.Match
-		it.IgnoreReason = r.Reason
-		it.WakeReason = wake
+		it.IgnoreRule = matchedRule.Match
+		it.IgnoreReason = matchedRule.Reason
+		it.WakeReason = matchedWake
 	} else {
 		it.Ignored = false
 		it.IgnoreRule = ""

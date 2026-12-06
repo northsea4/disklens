@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,8 +35,14 @@ func TestRedlineAndSymlinkProtection(t *testing.T) {
 		"/",
 		"/System",
 		"/System/Library/CoreServices",
+		"/system/library",
+		"/bin",
+		"/sbin/mount",
+		"/usr/bin",
+		"/etc/hosts",
 		"/Applications",
 		"/Library",
+		"/Library/Keychains",
 		"/Users",
 		"/opt/homebrew",
 		"~",
@@ -44,16 +51,21 @@ func TestRedlineAndSymlinkProtection(t *testing.T) {
 		"~/Library/Containers",
 		"~/Library/Group Containers",
 		"~/Desktop",
+		"~/desktop",
 		"~/Documents",
 		"~/Downloads",
 		"~/Pictures",
 		"~/dev",
 		"~/.ssh",
+		"~/.SSH",
 		"~/.ssh/id_ed25519",
+		"~/.SSH/ID_RSA",
 		"~/.gnupg",
 		"~/Library/Keychains",
+		"~/library/keychains/login.keychain-db",
 		"~/Library/Application Support/MobileSync",
 		"~/Library/Application Support/MobileSync/Backup",
+		"~/Library/Application Support/mobilesync/backup",
 		"~/Library/Containers/com.tencent.qq",
 		"~/Library/Containers/com.tencent.xinWeChat",
 		"~/Library/Group Containers/HUAQ24HBR6.dev.orbstack",
@@ -63,6 +75,15 @@ func TestRedlineAndSymlinkProtection(t *testing.T) {
 		if err := CheckRedline(home, p); err == nil {
 			t.Fatalf("expected redline error for %q, got nil", p)
 		}
+	}
+
+	// Dangling symlink pointing into ~/.ssh must also be blocked
+	dangling := filepath.Join(tmp, "dangling_ssh_link")
+	if err := os.Symlink(filepath.Join(home, ".ssh", "nonexistent_key"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRedline(home, dangling); err == nil {
+		t.Fatalf("expected dangling symlink into ~/.ssh to be blocked")
 	}
 
 	// Symlink traversal escape into ~/.ssh must be blocked
@@ -364,5 +385,269 @@ func TestDryRunLeavesDiskAndHistoryUntouched(t *testing.T) {
 	hf, err := plan.LoadHistory(dataDir)
 	if err != nil || len(hf.Entries) != 0 {
 		t.Fatalf("expected empty history after dry-run, got %+v", hf)
+	}
+}
+
+func TestValidateRejectsCorruptHistoryBeforeSideEffects(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	target := filepath.Join(home, "Library/Caches/Foo")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plan.HistoryPath(dataDir), []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &plan.Plan{
+		Version: 1,
+		Items: []plan.PlanEntry{
+			{ID: "foo", Title: "Foo", Action: plan.ActionTrash, DisplayPath: "~/Library/Caches/Foo", Paths: []string{"~/Library/Caches/Foo"}},
+		},
+	}
+	trashed := false
+	_, err := Run(context.Background(), p, Options{
+		HomeDir:       home,
+		DataDir:       dataDir,
+		Apply:         true,
+		RunningAppsFn: func() []string { return nil },
+		TrashFn: func(absPath string) error {
+			trashed = true
+			return nil
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected Run to reject corrupted history.json before executing")
+	}
+	if trashed {
+		t.Fatalf("TrashFn must not be called when history.json is corrupted")
+	}
+}
+
+func TestIncrementalPersistenceCancelAndColdBackupDashCollision(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	backupRoot := filepath.Join(tmp, "ext")
+	fakeTrash := filepath.Join(tmp, "trash")
+	c1 := filepath.Join(home, "Library/Caches/One")
+	c2 := filepath.Join(home, "Library/Caches/Two")
+	dashDir := filepath.Join(home, "Library/Caches/-dash-dir")
+	sameSlugA := filepath.Join(home, "Library/Caches/Alpha")
+	sameSlugB := filepath.Join(home, "Library/Caches/Beta")
+	for _, d := range []string{c1, c2, dashDir, sameSlugA, sameSlugB, dataDir, backupRoot, fakeTrash} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dashDir, "x.txt"), []byte("dash-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sameSlugA, "a.txt"), []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sameSlugB, "b.txt"), []byte("beta"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Part A: cancellation after item 1 persists item 1 to history.json and prunes it from plan.json
+	p1 := &plan.Plan{
+		Version:    1,
+		BackupRoot: backupRoot,
+		Items: []plan.PlanEntry{
+			{ID: "missing-backup", Title: "Missing", Action: plan.ActionBackupThenTrash, DisplayPath: "~/Library/Caches/Missing", Paths: []string{"~/Library/Caches/Missing"}},
+			{ID: "item-one", Title: "One", Action: plan.ActionTrash, DisplayPath: "~/Library/Caches/One", Paths: []string{"~/Library/Caches/One"}},
+			{ID: "item-two", Title: "Two", Action: plan.ActionTrash, DisplayPath: "~/Library/Caches/Two", Paths: []string{"~/Library/Caches/Two"}},
+		},
+	}
+	if err := plan.SavePlan(dataDir, p1); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	rep1, err := Run(ctx, p1, Options{
+		HomeDir:                home,
+		DataDir:                dataDir,
+		Apply:                  true,
+		SkipBackupSpaceReserve: true,
+		RunningAppsFn:          func() []string { return nil },
+		TrashFn: func(absPath string) error {
+			if err := os.Rename(absPath, filepath.Join(fakeTrash, filepath.Base(absPath))); err != nil {
+				return err
+			}
+			cancel()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected Run error on cancel: %v", err)
+	}
+	if !rep1.HasErrors || rep1.BackupSession != "" {
+		t.Fatalf("expected cancellation error and no empty backup session dir for missing backup, got %+v", rep1)
+	}
+	hf, err := plan.LoadHistory(dataDir)
+	if err != nil || len(hf.Entries) != 1 || hf.Entries[0].ID != "item-one" {
+		t.Fatalf("expected only item-one in history.json (not missing-backup or item-two), got %+v (err=%v)", hf, err)
+	}
+	reloaded, _, err := plan.LoadPlan(dataDir)
+	if err != nil || len(reloaded.Items) != 2 || reloaded.Items[0].ID != "missing-backup" || reloaded.Items[1].ID != "item-two" {
+		t.Fatalf("expected item-one pruned and item-two preserved in plan.json, got %+v (err=%v)", reloaded, err)
+	}
+	if _, statErr := os.Lstat(c2); statErr != nil {
+		t.Fatalf("expected item-two untouched after cancel: %v", statErr)
+	}
+
+	// Part B: dash-prefixed dir + colliding slug IDs cold backup & restore
+	p2 := &plan.Plan{
+		Version:    1,
+		BackupRoot: backupRoot,
+		Items: []plan.PlanEntry{
+			{ID: "dash/item", Title: "Dash", Action: plan.ActionBackupThenTrash, DisplayPath: "~/Library/Caches/-dash-dir", Paths: []string{"~/Library/Caches/-dash-dir"}, PhysBytes: 512},
+			{ID: "dash:item", Title: "Alpha", Action: plan.ActionBackupThenTrash, DisplayPath: "~/Library/Caches/Alpha", Paths: []string{"~/Library/Caches/Alpha"}, PhysBytes: 512},
+			{ID: "dash*item", Title: "Beta", Action: plan.ActionBackupThenTrash, DisplayPath: "~/Library/Caches/Beta", Paths: []string{"~/Library/Caches/Beta"}, PhysBytes: 512},
+		},
+	}
+	rep2, err := Run(context.Background(), p2, Options{
+		HomeDir:                home,
+		DataDir:                dataDir,
+		Apply:                  true,
+		SkipBackupSpaceReserve: true,
+		RunningAppsFn:          func() []string { return nil },
+		TrashFn: func(absPath string) error {
+			return os.Rename(absPath, filepath.Join(fakeTrash, filepath.Base(absPath)+"_b"))
+		},
+	})
+	if err != nil || rep2.HasErrors || len(rep2.HistoryEntries) != 3 {
+		t.Fatalf("cold backup dash/collision failed: err=%v rep=%+v", err, rep2)
+	}
+	seenArc := make(map[string]bool)
+	for _, he := range rep2.HistoryEntries {
+		if seenArc[he.ArchivePath] {
+			t.Fatalf("archive path collision: %s", he.ArchivePath)
+		}
+		seenArc[he.ArchivePath] = true
+	}
+	if out, err := exec.Command("bash", filepath.Join(rep2.BackupSession, "restore.sh")).CombinedOutput(); err != nil {
+		t.Fatalf("restore.sh failed: %v\n%s", err, string(out))
+	}
+	gotDash, err := os.ReadFile(filepath.Join(dashDir, "x.txt"))
+	if err != nil || string(gotDash) != "dash-ok" {
+		t.Fatalf("restored dash-dir mismatch: err=%v got=%q", err, string(gotDash))
+	}
+}
+
+func TestMultiHopDanglingSymlinkAndBackupRootValidationAndSessionUniqueness(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	backupRoot := filepath.Join(home, "backups")
+	fakeTrash := filepath.Join(tmp, "trash")
+	src1 := filepath.Join(home, "Library/Caches/App1")
+	src2 := filepath.Join(home, "Library/Caches/App2")
+	for _, d := range []string{filepath.Join(home, ".ssh"), src1, src2, dataDir, backupRoot, fakeTrash} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Multi-hop dangling symlink into ~/.ssh and dangling ancestor symlink
+	hop2 := filepath.Join(tmp, "hop2")
+	hop1 := filepath.Join(tmp, "hop1")
+	if err := os.Symlink(filepath.Join(home, ".ssh", "missing_key"), hop2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hop2, hop1); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRedline(home, hop1); err == nil {
+		t.Fatalf("expected multi-hop dangling symlink into ~/.ssh to be blocked")
+	}
+	dirLink := filepath.Join(tmp, "dir_hop")
+	if err := os.Symlink(filepath.Join(home, ".ssh", "nonexistent_dir"), dirLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRedline(home, filepath.Join(dirLink, "sub/secret")); err == nil {
+		t.Fatalf("expected dangling ancestor symlink into ~/.ssh to be blocked")
+	}
+
+	// 2. BackupRoot redline & overlap checks + ~/ expansion
+	pOverlap := &plan.Plan{
+		Version:    1,
+		BackupRoot: "~/Library/Caches/App1/sub_backup",
+		Items: []plan.PlanEntry{
+			{ID: "app1", Title: "App1", Action: plan.ActionBackupThenTrash, DisplayPath: "~/Library/Caches/App1", Paths: []string{"~/Library/Caches/App1"}, PhysBytes: 100},
+		},
+	}
+	repOverlap, err := Validate(pOverlap, Options{HomeDir: home, RunningAppsFn: func() []string { return nil }})
+	if err != nil || !repOverlap.HasErrors {
+		t.Fatalf("expected Validate to reject overlapping backup_root, got err=%v rep=%+v", err, repOverlap)
+	}
+	if _, err := CheckBackupRoot(home, "~/.ssh/backups", pOverlap); err == nil {
+		t.Fatalf("expected CheckBackupRoot to reject redline ~/.ssh")
+	}
+
+	// 3. uint64 overflow protection on totalBackupBytes
+	pOverflow := &plan.Plan{
+		Version:    1,
+		BackupRoot: "~/backups",
+		Items: []plan.PlanEntry{
+			{ID: "o1", Title: "O1", Action: plan.ActionBackupThenTrash, DisplayPath: "~/Library/Caches/App1", Paths: []string{"~/Library/Caches/App1"}, PhysBytes: math.MaxUint64 - 10},
+			{ID: "o2", Title: "O2", Action: plan.ActionBackupThenTrash, DisplayPath: "~/Library/Caches/App2", Paths: []string{"~/Library/Caches/App2"}, PhysBytes: 100},
+		},
+	}
+	repOverflow, err := Validate(pOverflow, Options{
+		HomeDir:       home,
+		RunningAppsFn: func() []string { return nil },
+		DiskUsageFn: func(path string) (macos.DiskUsage, error) {
+			return macos.DiskUsage{Path: path, FSType: "apfs", FreeBytes: 10 << 30}, nil
+		},
+	})
+	if err != nil || !repOverflow.HasErrors {
+		t.Fatalf("expected Validate to catch uint64 overflow, got err=%v rep=%+v", err, repOverflow)
+	}
+
+	// 4. Same-second consecutive Run calls create distinct session dirs (no manifest overwrite)
+	if err := os.WriteFile(filepath.Join(src1, "a.txt"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src2, "b.txt"), []byte("2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runOpts := Options{
+		HomeDir:                home,
+		DataDir:                dataDir,
+		BackupRoot:             "~/backups",
+		Apply:                  true,
+		SkipBackupSpaceReserve: true,
+		RunningAppsFn:          func() []string { return nil },
+		TrashFn: func(absPath string) error {
+			return os.Rename(absPath, filepath.Join(fakeTrash, filepath.Base(absPath)))
+		},
+	}
+	repA, err := Run(context.Background(), &plan.Plan{
+		Version: 1,
+		Items:   []plan.PlanEntry{{ID: "same", Title: "App1", Action: plan.ActionBackupThenTrash, DisplayPath: "~/Library/Caches/App1", Paths: []string{"~/Library/Caches/App1"}}},
+	}, runOpts)
+	if err != nil || repA.HasErrors {
+		t.Fatalf("runA failed: err=%v rep=%+v", err, repA)
+	}
+	repB, err := Run(context.Background(), &plan.Plan{
+		Version: 1,
+		Items:   []plan.PlanEntry{{ID: "same", Title: "App2", Action: plan.ActionBackupThenTrash, DisplayPath: "~/Library/Caches/App2", Paths: []string{"~/Library/Caches/App2"}}},
+	}, runOpts)
+	if err != nil || repB.HasErrors {
+		t.Fatalf("runB failed: err=%v rep=%+v", err, repB)
+	}
+	if repA.BackupSession == repB.BackupSession {
+		t.Fatalf("expected distinct backup session dirs even within same second, both got %s", repA.BackupSession)
+	}
+	if _, err := os.Stat(filepath.Join(repA.BackupSession, "manifest.json")); err != nil {
+		t.Fatalf("first session manifest lost: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repB.BackupSession, "manifest.json")); err != nil {
+		t.Fatalf("second session manifest missing: %v", err)
 	}
 }

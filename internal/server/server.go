@@ -15,14 +15,18 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/northsea4/disklens/internal/config"
 	"github.com/northsea4/disklens/internal/dossier"
+	"github.com/northsea4/disklens/internal/executor"
 	"github.com/northsea4/disklens/internal/macos"
 	"github.com/northsea4/disklens/internal/plan"
 	"github.com/northsea4/disklens/internal/rules"
@@ -211,7 +215,7 @@ func NewHandler(opts Options) (http.Handler, string, error) {
 	mux.HandleFunc("/api/scan-exclude", s.handleScanExclude)
 	mux.HandleFunc("/", s.handleSPA)
 
-	return s.withAuth(mux), token, nil
+	return s.withSecurityHeaders(s.withAuth(s.withCSRFCheck(mux))), token, nil
 }
 
 // ListenAndServe starts the review server until ctx is cancelled.
@@ -259,6 +263,9 @@ func ListenAndServe(ctx context.Context, opts Options, out io.Writer) error {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
@@ -282,6 +289,61 @@ func ListenAndServe(ctx context.Context, opts Options, out io.Writer) error {
 type server struct {
 	opts  Options
 	token string
+	mu    sync.Mutex
+}
+
+func (s *server) withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *server) withCSRFCheck(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				writeJSONError(w, http.StatusForbidden, "forbidden: cross-site request rejected")
+				return
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || !sameOriginHost(u.Host, r.Host, !s.opts.LAN) {
+					writeJSONError(w, http.StatusForbidden, "forbidden: origin mismatch")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func sameOriginHost(originHost, reqHost string, allowLoopbackAlias bool) bool {
+	if originHost == "" || reqHost == "" {
+		return false
+	}
+	if strings.EqualFold(originHost, reqHost) {
+		return true
+	}
+	if !allowLoopbackAlias {
+		return false
+	}
+	oh, op := splitHostPortDefault(originHost)
+	rh, rp := splitHostPortDefault(reqHost)
+	return op == rp && isLoopbackHost(oh) && isLoopbackHost(rh)
+}
+
+func splitHostPortDefault(hostport string) (string, string) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return h, p
+	}
+	return strings.Trim(hostport, "[]"), ""
+}
+
+func isLoopbackHost(h string) bool {
+	return strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1"
 }
 
 func (s *server) withAuth(next http.Handler) http.Handler {
@@ -407,10 +469,10 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		APFSSnapshots:   nonNilStrings(sys.APFSSnapshots),
 		RunningApps:     nonNilStrings(sys.RunningApps),
 		LatestSnapshot:  latestMeta,
-		Snapshots:       metas,
+		Snapshots:       nonNilMetas(metas),
 		Config: OverviewConfig{
 			BackupRoot:   cfg.BackupRoot,
-			ProjectRoots: cfg.ProjectRoots,
+			ProjectRoots: nonNilStrings(cfg.ProjectRoots),
 			MaxSnapshots: cfg.MaxSnapshots,
 		},
 		LANMode: s.opts.LAN,
@@ -476,9 +538,6 @@ func (s *server) handleItems(w http.ResponseWriter, r *http.Request) {
 	latestHistByID := make(map[string]plan.HistoryEntry)
 	latestHistByPath := make(map[string]plan.HistoryEntry)
 	for _, h := range hist.Entries {
-		if h.Status != plan.HistoryCompleted {
-			continue
-		}
 		latestHistByID[h.ID] = h
 		if h.DisplayPath != "" {
 			latestHistByPath[h.DisplayPath] = h
@@ -493,8 +552,8 @@ func (s *server) handleItems(w http.ResponseWriter, r *http.Request) {
 			ReviewItem:   it,
 			ExistsOnDisk: exists,
 		}
-		if he, ok := findHistoryMatch(it, latestHistByID, latestHistByPath); ok {
-			isCommandHandled := he.Action == plan.ActionCommand && latest.CreatedAt != "" && he.ExecutedAt >= latest.CreatedAt
+		if he, ok := findHistoryMatch(it, latestHistByID, latestHistByPath); ok && he.Status == plan.HistoryCompleted {
+			isCommandHandled := he.Action == plan.ActionCommand && latest.CreatedAt != "" && isExecutedAfterSnapshot(he.ExecutedAt, latest.CreatedAt)
 			isPathHandled := he.Action != plan.ActionCommand && !exists
 			if isCommandHandled || isPathHandled {
 				dto.Handled = true
@@ -551,16 +610,18 @@ func (s *server) handlePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, p)
 	case http.MethodPost:
-		r.Body = http.MaxBytesReader(w, r.Body, maxPlanBodyBytes)
 		var p plan.Plan
-		dec := json.NewDecoder(r.Body)
-		if err := dec.Decode(&p); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				writeJSONError(w, http.StatusRequestEntityTooLarge, "plan payload exceeds 2 MiB limit")
-				return
-			}
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid plan json: %v", err))
+		if !decodeJSONBody(w, r, maxPlanBodyBytes, "plan payload exceeds 2 MiB limit", &p) {
+			return
+		}
+		if err := s.validatePlanBoundaries(&p); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, exists, err := plan.LoadPlan(s.opts.DataDir); exists && err != nil {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("existing plan.json is corrupted (refusing to overwrite): %v", err))
 			return
 		}
 		if err := plan.SavePlan(s.opts.DataDir, &p); err != nil {
@@ -571,6 +632,34 @@ func (s *server) handlePlan(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+func (s *server) validatePlanBoundaries(p *plan.Plan) error {
+	if err := plan.ValidatePlan(p); err != nil {
+		return err
+	}
+	if strings.TrimSpace(p.BackupRoot) != "" {
+		if _, err := executor.CheckBackupRoot(s.opts.HomeDir, p.BackupRoot, p); err != nil {
+			return err
+		}
+	}
+	for _, it := range p.Items {
+		if it.Action == plan.ActionKeep {
+			continue
+		}
+		if it.Action == plan.ActionCommand {
+			if !executor.IsCommandAllowed(it.Command) {
+				return fmt.Errorf("command %q for %q is not in the hardcoded whitelist", it.Command, it.ID)
+			}
+			continue
+		}
+		for _, rawP := range plan.ConcretePaths(it) {
+			if err := executor.CheckRedline(s.opts.HomeDir, rawP); err != nil {
+				return fmt.Errorf("item %q violates %w", it.ID, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *server) handleIgnore(w http.ResponseWriter, r *http.Request) {
@@ -586,12 +675,12 @@ func (s *server) handleIgnore(w http.ResponseWriter, r *http.Request) {
 			"scan_exclude": nonNilStrings(cfg.ScanExclude),
 		})
 	case http.MethodPost:
-		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 		var rule config.IgnoreRule
-		if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+		if !decodeJSONBody(w, r, maxJSONBodyBytes, "request body too large", &rule) {
 			return
 		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		cfg, err := config.Load(s.opts.ConfigPath)
 		if err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
@@ -610,17 +699,21 @@ func (s *server) handleIgnore(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodDelete:
 		match := strings.TrimSpace(r.URL.Query().Get("match"))
-		if match == "" && r.Body != nil {
+		if match == "" && r.Body != nil && r.ContentLength != 0 {
 			var body struct {
 				Match string `json:"match"`
 			}
-			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)).Decode(&body)
+			if !decodeJSONBody(w, r, maxJSONBodyBytes, "request body too large", &body) {
+				return
+			}
 			match = strings.TrimSpace(body.Match)
 		}
 		if match == "" {
 			writeJSONError(w, http.StatusBadRequest, "match parameter is required")
 			return
 		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		cfg, err := config.Load(s.opts.ConfigPath)
 		if err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
@@ -654,14 +747,14 @@ func (s *server) handleScanExclude(w http.ResponseWriter, r *http.Request) {
 			"scan_exclude": nonNilStrings(cfg.ScanExclude),
 		})
 	case http.MethodPost:
-		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 		var body struct {
 			Path string `json:"path"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+		if !decodeJSONBody(w, r, maxJSONBodyBytes, "request body too large", &body) {
 			return
 		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		cfg, err := config.Load(s.opts.ConfigPath)
 		if err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
@@ -680,17 +773,21 @@ func (s *server) handleScanExclude(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodDelete:
 		p := strings.TrimSpace(r.URL.Query().Get("path"))
-		if p == "" && r.Body != nil {
+		if p == "" && r.Body != nil && r.ContentLength != 0 {
 			var body struct {
 				Path string `json:"path"`
 			}
-			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)).Decode(&body)
+			if !decodeJSONBody(w, r, maxJSONBodyBytes, "request body too large", &body) {
+				return
+			}
 			p = strings.TrimSpace(body.Path)
 		}
 		if p == "" {
 			writeJSONError(w, http.StatusBadRequest, "path parameter is required")
 			return
 		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		cfg, err := config.Load(s.opts.ConfigPath)
 		if err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
@@ -723,7 +820,7 @@ func (s *server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reqPath := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
+	reqPath := strings.TrimPrefix(stdpath.Clean("/"+r.URL.Path), "/")
 	if reqPath == "" || reqPath == "." {
 		reqPath = "index.html"
 	}
@@ -763,25 +860,30 @@ func serveStaticBytes(w http.ResponseWriter, r *http.Request, name string, data 
 }
 
 func findHistoryMatch(it rules.ReviewItem, byID, byPath map[string]plan.HistoryEntry) (plan.HistoryEntry, bool) {
+	var best plan.HistoryEntry
+	var found bool
+	consider := func(he plan.HistoryEntry) {
+		if !found || isExecutedAfterSnapshot(he.ExecutedAt, best.ExecutedAt) {
+			best = he
+			found = true
+		}
+	}
 	if he, ok := byID[it.ID]; ok {
-		return he, true
+		consider(he)
 	}
 	if he, ok := byPath[it.DisplayPath]; ok {
-		return he, true
+		consider(he)
 	}
 	for _, p := range it.Paths {
 		if he, ok := byPath[p]; ok {
-			return he, true
+			consider(he)
 		}
 	}
-	return plan.HistoryEntry{}, false
+	return best, found
 }
 
 func anyPathExists(home, displayPath string, paths []string) bool {
-	cands := paths
-	if len(cands) == 0 && displayPath != "" && !strings.HasPrefix(displayPath, "[") {
-		cands = []string{displayPath}
-	}
+	cands := plan.ConcretePaths(plan.PlanEntry{DisplayPath: displayPath, Paths: paths})
 	for _, p := range cands {
 		abs := expandHome(home, p)
 		if _, err := os.Lstat(abs); err == nil {
@@ -886,6 +988,37 @@ func nonNilIgnores(in []config.IgnoreRule) []config.IgnoreRule {
 		return []config.IgnoreRule{}
 	}
 	return in
+}
+
+func nonNilMetas(in []snapshot.Meta) []snapshot.Meta {
+	if in == nil {
+		return []snapshot.Meta{}
+	}
+	return in
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, tooLargeMsg string, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, tooLargeMsg)
+			return false
+		}
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+		return false
+	}
+	return true
+}
+
+func isExecutedAfterSnapshot(executedAt, snapshotCreatedAt string) bool {
+	if et, err1 := time.Parse(time.RFC3339Nano, executedAt); err1 == nil {
+		if st, err2 := time.Parse(time.RFC3339Nano, snapshotCreatedAt); err2 == nil {
+			return !et.Before(st)
+		}
+	}
+	return executedAt >= snapshotCreatedAt
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

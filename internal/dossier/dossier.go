@@ -1,6 +1,7 @@
 package dossier
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,11 +109,37 @@ func SaveFindings(dataDir string, findings []Finding) error {
 	if err != nil {
 		return err
 	}
-	tmp := FindingsPath(dataDir) + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dataDir, ".findings.json.tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, FindingsPath(dataDir))
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, FindingsPath(dataDir)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // BuildDossier extracts top-N unexplained large directories (excluding already covered
@@ -203,7 +230,7 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		rel := contractHome(home, d.Path)
 		dispPath := rel
 		if redact {
-			dispPath = strings.ReplaceAll(dispPath, filepath.Base(home), "<user>")
+			dispPath = redactUsername(home, dispPath)
 		}
 		topChildren := listTopChildren(d.Path, 10)
 		baseName := filepath.Base(d.Path)
@@ -312,6 +339,26 @@ func contractHome(home, p string) string {
 	return p
 }
 
+func redactUsername(home, p string) string {
+	cleanHome := filepath.Clean(home)
+	if cleanHome != "" && cleanHome != "/" {
+		p = strings.ReplaceAll(p, cleanHome+"/", "~/")
+		base := filepath.Base(cleanHome)
+		switch base {
+		case "", ".", "/", "Library", "Applications", "Documents", "Downloads", "Desktop", "dev", "Projects", "Code", "workspace":
+			return p
+		}
+		segs := strings.Split(p, "/")
+		for i, seg := range segs {
+			if seg == base && !(i == 0 && seg == "~") {
+				segs[i] = "<user>"
+			}
+		}
+		p = strings.Join(segs, "/")
+	}
+	return p
+}
+
 // MergeFindings overlays cached Agent findings onto existing ReviewItems (or adds new ones),
 // evaluates review ignore & bloat watchdog status, and sorts items descending by PhysBytes.
 func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map[string]int64, cfg *config.Config, cached map[string]Finding) []rules.ReviewItem {
@@ -348,6 +395,15 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			if !exists {
 				idx, exists = idxByPath[lookupKey]
 			}
+			if !exists && strings.Contains(path, "<user>") {
+				if baseUser := filepath.Base(filepath.Clean(home)); baseUser != "" && baseUser != "/" && baseUser != "." {
+					unredacted := strings.ReplaceAll(path, "<user>", baseUser)
+					idx, exists = idxByPath[unredacted]
+					if !exists {
+						idx, exists = idxByPath[contractHome(home, unredacted)]
+					}
+				}
+			}
 			if exists {
 				// Enrich suspected-orphan / generic items with Agent explanation
 				if items[idx].Source == "orphan" {
@@ -370,12 +426,26 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 				abs = filepath.Join(home, path[2:])
 			}
 			d, ok := dirMap[abs]
+			if (!ok || d.Phys == 0) && strings.Contains(path, "<user>") {
+				if baseUser := filepath.Base(filepath.Clean(home)); baseUser != "" && baseUser != "/" && baseUser != "." {
+					unredacted := strings.ReplaceAll(path, "<user>", baseUser)
+					if strings.HasPrefix(unredacted, "~/") {
+						uAbs := filepath.Join(home, unredacted[2:])
+						if d2, ok2 := dirMap[uAbs]; ok2 {
+							abs = uAbs
+							d = d2
+							ok = true
+						}
+					}
+				}
+			}
 			if !ok || d.Phys == 0 {
 				continue
 			}
 			dispPath := contractHome(home, abs)
+			sum := sha256.Sum256([]byte(dispPath))
 			it := rules.ReviewItem{
-				ID:             "agent-" + strings.ReplaceAll(strings.TrimPrefix(dispPath, "~/"), "/", "_"),
+				ID:             fmt.Sprintf("agent-%x-%s", sum[:4], strings.ReplaceAll(strings.TrimPrefix(dispPath, "~/"), "/", "_")),
 				Source:         "agent",
 				Title:          f.Title,
 				Category:       f.Category,

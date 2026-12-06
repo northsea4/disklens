@@ -89,4 +89,15 @@ func TestAddIgnoreTypeValidation(t *testing.T) {
 	if err := cfg.AddIgnore(IgnoreRule{Match: "   ", Type: MatchExact}); err == nil {
 		t.Fatalf("expected empty ignore match to fail")
 	}
+	if err := cfg.AddIgnore(IgnoreRule{Match: "~/dev/bad", Type: MatchExact, WarnAboveGB: -1}); err == nil {
+		t.Fatalf("expected negative warn_above_gb to fail")
+	}
+
+	// Verify ** prefix boundary does not match sibling directory dev-other
+	if err := cfg.AddIgnore(IgnoreRule{Match: "~/dev/**/node_modules", Type: MatchGlob}); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := cfg.MatchIgnore("/Users/alice", "~/dev-other/app/node_modules", "", 1<<30, 0); r != nil {
+		t.Fatalf("expected ~/dev/**/node_modules not to match sibling ~/dev-other/app/node_modules, got %+v", r)
+	}
 }

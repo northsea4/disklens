@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -125,16 +126,15 @@ func CheckRedline(home, rawPath string) error {
 
 	// Resolve symlinks on ancestor directories (without dereferencing a leaf symlink itself,
 	// since NSFileManager trashItemAtURL trashes symlinks without following them).
-	// Also if the leaf IS a symlink whose target points to a redline, inspect that too.
-	resolvedLeafDir, err := resolveExistingAncestors(filepath.Dir(abs))
-	if err == nil {
+	// Also resolve multi-hop symlink chains (including dangling links) on the leaf target.
+	if resolvedLeafDir, err := resolvePathResolvingLinks(filepath.Dir(abs), 0); err == nil {
 		resolved := filepath.Clean(filepath.Join(resolvedLeafDir, filepath.Base(abs)))
 		if err := matchRedlinePath(home, resolved); err != nil {
 			return fmt.Errorf("%w (via symlink ancestor %s)", err, resolved)
 		}
 	}
 	if fi, err := os.Lstat(abs); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		if target, err := filepath.EvalSymlinks(abs); err == nil {
+		if target, err := resolvePathResolvingLinks(abs, 0); err == nil {
 			if err := matchRedlinePath(home, filepath.Clean(target)); err != nil {
 				return fmt.Errorf("%w (symlink target %s)", err, target)
 			}
@@ -143,24 +143,78 @@ func CheckRedline(home, rawPath string) error {
 	return nil
 }
 
-func resolveExistingAncestors(dir string) (string, error) {
-	dir = filepath.Clean(dir)
-	var tail []string
-	cur := dir
-	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
-			return resolved, nil
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return dir, nil
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
+func resolvePathResolvingLinks(p string, depth int) (string, error) {
+	p = filepath.Clean(p)
+	if depth > 16 {
+		return "", fmt.Errorf("too many levels of symbolic links: %s", p)
 	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	parent := filepath.Dir(p)
+	if parent == p {
+		return p, nil
+	}
+	resolvedParent, err := resolvePathResolvingLinks(parent, depth+1)
+	if err != nil {
+		return "", err
+	}
+	cur := filepath.Join(resolvedParent, filepath.Base(p))
+	if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		rawTarget, rerr := os.Readlink(cur)
+		if rerr != nil {
+			return cur, nil
+		}
+		targetAbs := rawTarget
+		if !filepath.IsAbs(targetAbs) {
+			targetAbs = filepath.Join(resolvedParent, targetAbs)
+		}
+		return resolvePathResolvingLinks(targetAbs, depth+1)
+	}
+	return cur, nil
+}
+
+// CheckBackupRoot validates that rawRoot is an absolute, non-redline directory
+// and does not overlap with any cleanup source path in plan p.
+func CheckBackupRoot(home, rawRoot string, p *plan.Plan) (string, error) {
+	trimmed := strings.TrimSpace(rawRoot)
+	if trimmed == "" {
+		return "", fmt.Errorf("backup_root must not be empty")
+	}
+	absRoot := expandHome(home, trimmed)
+	if !filepath.IsAbs(absRoot) {
+		return "", fmt.Errorf("backup_root %q must be an absolute path", rawRoot)
+	}
+	absRoot = filepath.Clean(absRoot)
+	if err := CheckRedline(home, absRoot); err != nil {
+		return "", fmt.Errorf("backup_root violates %w", err)
+	}
+	resolvedRoot := absRoot
+	if r, err := resolvePathResolvingLinks(absRoot, 0); err == nil {
+		resolvedRoot = r
+	}
+	if p != nil {
+		for _, it := range p.Items {
+			if it.Action != plan.ActionTrash && it.Action != plan.ActionBackupThenTrash {
+				continue
+			}
+			for _, rawP := range plan.ConcretePaths(it) {
+				srcAbs := filepath.Clean(expandHome(home, rawP))
+				if !filepath.IsAbs(srcAbs) {
+					continue
+				}
+				resolvedSrc := srcAbs
+				if r, err := resolvePathResolvingLinks(srcAbs, 0); err == nil {
+					resolvedSrc = r
+				}
+				if hasPathPrefixFold(resolvedRoot, resolvedSrc) || hasPathPrefixFold(resolvedSrc, resolvedRoot) ||
+					hasPathPrefixFold(absRoot, srcAbs) || hasPathPrefixFold(srcAbs, absRoot) {
+					return "", fmt.Errorf("backup_root %q overlaps with cleanup source path %q (%s)", absRoot, rawP, it.ID)
+				}
+			}
+		}
+	}
+	return absRoot, nil
 }
 
 func matchRedlinePath(home, cleanAbs string) error {
@@ -177,7 +231,15 @@ func matchRedlinePath(home, cleanAbs string) error {
 	}
 
 	// 1. Subtree-protected redlines: exact path OR anything underneath is strictly forbidden.
-	subtreeRedlines := []string{"/System"}
+	subtreeRedlines := []string{
+		"/System",
+		"/bin",
+		"/sbin",
+		"/usr",
+		"/etc",
+		"/private/etc",
+		"/Library/Keychains",
+	}
 	for _, h := range homeVariants {
 		subtreeRedlines = append(subtreeRedlines,
 			filepath.Join(h, ".ssh"),
@@ -191,7 +253,7 @@ func matchRedlinePath(home, cleanAbs string) error {
 	}
 	for _, rl := range subtreeRedlines {
 		rl = filepath.Clean(rl)
-		if cleanAbs == rl || strings.HasPrefix(cleanAbs, rl+"/") {
+		if hasPathPrefixFold(cleanAbs, rl) {
 			return fmt.Errorf("redline protected subtree: %s", rl)
 		}
 	}
@@ -222,11 +284,37 @@ func matchRedlinePath(home, cleanAbs string) error {
 		)
 	}
 	for _, rl := range exactRedlines {
-		if cleanAbs == filepath.Clean(rl) {
+		if equalPathFold(cleanAbs, rl) {
 			return fmt.Errorf("redline protected root: %s", rl)
 		}
 	}
 	return nil
+}
+
+func equalPathFold(a, b string) bool {
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+}
+
+func hasPathPrefixFold(path, prefix string) bool {
+	p := filepath.Clean(path)
+	pref := filepath.Clean(prefix)
+	if equalPathFold(p, pref) {
+		return true
+	}
+	if pref == "/" {
+		return strings.HasPrefix(p, "/")
+	}
+	pSegs := strings.Split(p, "/")
+	prefSegs := strings.Split(pref, "/")
+	if len(pSegs) < len(prefSegs) {
+		return false
+	}
+	for i, seg := range prefSegs {
+		if !strings.EqualFold(pSegs[i], seg) {
+			return false
+		}
+	}
+	return true
 }
 
 // Validate checks the Cleanup Plan against redlines, path existence, running apps,
@@ -239,6 +327,14 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 	}
 	if err := plan.ValidatePlan(p); err != nil {
 		return nil, err
+	}
+	if opts.DataDir != "" {
+		if _, err := plan.LoadHistory(opts.DataDir); err != nil {
+			return nil, fmt.Errorf("history.json corrupted (refusing to run until fixed): %w", err)
+		}
+		if _, exists, err := plan.LoadPlan(opts.DataDir); exists && err != nil && (opts.PlanPath == "" || opts.PlanPath == plan.PlanPath(opts.DataDir)) {
+			return nil, fmt.Errorf("plan.json corrupted: %w", err)
+		}
 	}
 
 	running := opts.RunningAppsFn()
@@ -273,7 +369,7 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 		}
 
 		// Trash or BackupThenTrash
-		paths := itemPaths(it)
+		paths := plan.ConcretePaths(it)
 		for _, rawP := range paths {
 			if err := CheckRedline(opts.HomeDir, rawP); err != nil {
 				rep.HasErrors = true
@@ -296,7 +392,16 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 
 		if it.Action == plan.ActionBackupThenTrash {
 			hasBackupItems = true
-			totalBackupBytes += it.PhysBytes
+			if it.PhysBytes > math.MaxUint64-totalBackupBytes {
+				rep.HasErrors = true
+				rep.Issues = append(rep.Issues, ValidationIssue{
+					ItemID:  it.ID,
+					Level:   "error",
+					Message: "total cold backup size overflows uint64",
+				})
+			} else {
+				totalBackupBytes += it.PhysBytes
+			}
 		}
 
 		// Advisory running-app check based on title/path hints
@@ -313,12 +418,18 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 	}
 
 	if hasBackupItems {
-		bRoot := resolveBackupRoot(p, opts)
-		if bRoot == "" {
+		rawRoot := resolveBackupRoot(p, opts)
+		if rawRoot == "" {
 			rep.HasErrors = true
 			rep.Issues = append(rep.Issues, ValidationIssue{
 				Level:   "error",
 				Message: "cold backup items selected, but no external backup_root is configured (pass --backup-root or select an external volume)",
+			})
+		} else if bRoot, berr := CheckBackupRoot(opts.HomeDir, rawRoot, p); berr != nil {
+			rep.HasErrors = true
+			rep.Issues = append(rep.Issues, ValidationIssue{
+				Level:   "error",
+				Message: berr.Error(),
 			})
 		} else {
 			fi, err := os.Stat(bRoot)
@@ -336,7 +447,7 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 						Level:   "error",
 						Message: fmt.Sprintf("statfs backup_root %q failed: %v", bRoot, err),
 					})
-				} else if totalBackupBytes+opts.BackupReserveBytes > du.FreeBytes {
+				} else if du.FreeBytes < opts.BackupReserveBytes || totalBackupBytes > du.FreeBytes-opts.BackupReserveBytes {
 					rep.HasErrors = true
 					rep.Issues = append(rep.Issues, ValidationIssue{
 						Level: "error",
@@ -344,9 +455,13 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 							bRoot, totalBackupBytes, opts.BackupReserveBytes, du.FreeBytes),
 					})
 				} else if isFATOrExFAT(du.FSType) {
+					verifyCmd := "tar -tf"
+					if opts.Gzip {
+						verifyCmd = "tar -tzf"
+					}
 					rep.Issues = append(rep.Issues, ValidationIssue{
 						Level:   "warning",
-						Message: fmt.Sprintf("backup_root %s uses %s: forcing BSD tar archive + tar -tf + SHA-256 + restore.sh", bRoot, du.FSType),
+						Message: fmt.Sprintf("backup_root %s uses %s: forcing BSD tar archive + %s + SHA-256 + restore.sh", bRoot, du.FSType, verifyCmd),
 					})
 				}
 			}
@@ -371,46 +486,106 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 		return rep, fmt.Errorf("plan validation failed; resolve errors before applying")
 	}
 
-	var hasBackup bool
-	for _, it := range p.Items {
-		if it.Action == plan.ActionBackupThenTrash {
-			hasBackup = true
-			break
-		}
-	}
-
 	var sessionDir string
 	var manifest Manifest
-	if hasBackup {
-		bRoot := resolveBackupRoot(p, opts)
-		sessionDir = filepath.Join(bRoot, "disklens-backup-"+time.Now().Format("20060102-150405"))
-		if err := os.MkdirAll(sessionDir, 0o755); err != nil {
-			return rep, fmt.Errorf("create backup session dir %s: %w", sessionDir, err)
+	usedArchives := make(map[string]bool)
+	ensureSession := func() (string, error) {
+		if sessionDir != "" {
+			return sessionDir, nil
 		}
+		bRoot := resolveBackupRoot(p, opts)
+		baseName := "disklens-backup-" + time.Now().Format("20060102-150405")
+		var dir string
+		var mkdirErr error
+		for suffix := 1; suffix <= 1000; suffix++ {
+			cand := baseName
+			if suffix > 1 {
+				cand = fmt.Sprintf("%s-%d", baseName, suffix)
+			}
+			full := filepath.Join(bRoot, cand)
+			mkdirErr = os.Mkdir(full, 0o755)
+			if mkdirErr == nil {
+				dir = full
+				break
+			}
+			if !errors.Is(mkdirErr, os.ErrExist) {
+				break
+			}
+		}
+		if dir == "" {
+			return "", fmt.Errorf("create backup session dir under %s: %w", bRoot, mkdirErr)
+		}
+		sessionDir = dir
 		rep.BackupSession = sessionDir
 		manifest = Manifest{
 			Version:    1,
 			CreatedAt:  time.Now().Format(time.RFC3339),
 			BackupRoot: bRoot,
 		}
+		return sessionDir, nil
 	}
 
-	for _, it := range p.Items {
+	origItems := append([]plan.PlanEntry(nil), p.Items...)
+	persistItem := func(entry plan.HistoryEntry) error {
+		if opts.DataDir == "" {
+			return nil
+		}
+		if err := plan.AppendHistory(opts.DataDir, []plan.HistoryEntry{entry}); err != nil {
+			return fmt.Errorf("append history.json: %w", err)
+		}
+		if !rep.CompletedIDs[entry.ID] {
+			return nil
+		}
+		remaining := make([]plan.PlanEntry, 0, len(origItems))
+		for _, orig := range origItems {
+			if rep.CompletedIDs[orig.ID] {
+				continue
+			}
+			remaining = append(remaining, orig)
+		}
+		p.Items = remaining
+		if err := savePlanAtPath(opts, p); err != nil {
+			return fmt.Errorf("update plan.json: %w", err)
+		}
+		return nil
+	}
+
+	for _, it := range origItems {
 		if it.Action == plan.ActionKeep {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			rep.HasErrors = true
+			rep.Issues = append(rep.Issues, ValidationIssue{
+				ItemID:  it.ID,
+				Level:   "error",
+				Message: fmt.Sprintf("execution cancelled before item %s: %v", it.ID, err),
+			})
+			break
 		}
 		nowStr := time.Now().Format(time.RFC3339)
 		switch it.Action {
 		case plan.ActionBackupThenTrash:
-			entry, err := executeBackupThenTrash(ctx, it, opts, sessionDir, &manifest)
+			entry, skipped, err := executeBackupThenTrash(ctx, it, opts, ensureSession, &manifest, usedArchives)
+			if skipped {
+				rep.Issues = append(rep.Issues, ValidationIssue{
+					ItemID:  it.ID,
+					Level:   "warning",
+					Message: fmt.Sprintf("skipped cold backup for missing path(s): %s", it.DisplayPath),
+				})
+				continue
+			}
 			entry.ExecutedAt = nowStr
 			rep.HistoryEntries = append(rep.HistoryEntries, entry)
 			if err != nil {
 				rep.HasErrors = true
 				rep.Issues = append(rep.Issues, ValidationIssue{ItemID: it.ID, Level: "error", Message: err.Error()})
-				continue
+			} else {
+				rep.CompletedIDs[it.ID] = true
 			}
-			rep.CompletedIDs[it.ID] = true
+			if perr := persistItem(entry); perr != nil {
+				return rep, perr
+			}
 
 		case plan.ActionTrash:
 			entry := plan.HistoryEntry{
@@ -425,7 +600,8 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 				Status:      plan.HistoryCompleted,
 			}
 			var errs []string
-			for _, rawP := range itemPaths(it) {
+			trashedCount := 0
+			for _, rawP := range plan.ConcretePaths(it) {
 				if err := CheckRedline(opts.HomeDir, rawP); err != nil {
 					errs = append(errs, err.Error())
 					break
@@ -433,11 +609,23 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 				abs := expandHome(opts.HomeDir, rawP)
 				if _, statErr := os.Lstat(abs); errors.Is(statErr, os.ErrNotExist) {
 					continue
+				} else if statErr != nil {
+					errs = append(errs, statErr.Error())
+					break
 				}
 				if err := opts.TrashFn(abs); err != nil {
 					errs = append(errs, err.Error())
 					break
 				}
+				trashedCount++
+			}
+			if len(errs) == 0 && trashedCount == 0 {
+				rep.Issues = append(rep.Issues, ValidationIssue{
+					ItemID:  it.ID,
+					Level:   "warning",
+					Message: fmt.Sprintf("skipped trash for missing path(s): %s", it.DisplayPath),
+				})
+				continue
 			}
 			if len(errs) > 0 {
 				entry.Status = plan.HistoryFailed
@@ -448,6 +636,9 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 				rep.CompletedIDs[it.ID] = true
 			}
 			rep.HistoryEntries = append(rep.HistoryEntries, entry)
+			if perr := persistItem(entry); perr != nil {
+				return rep, perr
+			}
 
 		case plan.ActionCommand:
 			entry := plan.HistoryEntry{
@@ -469,6 +660,9 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 				rep.HasErrors = true
 				rep.Issues = append(rep.Issues, ValidationIssue{ItemID: it.ID, Level: "error", Message: entry.Error})
 				rep.HistoryEntries = append(rep.HistoryEntries, entry)
+				if perr := persistItem(entry); perr != nil {
+					return rep, perr
+				}
 				continue
 			}
 			var cmdErr error
@@ -487,31 +681,16 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 				rep.CompletedIDs[it.ID] = true
 			}
 			rep.HistoryEntries = append(rep.HistoryEntries, entry)
-		}
-	}
-
-	if opts.DataDir != "" && len(rep.HistoryEntries) > 0 {
-		if err := plan.AppendHistory(opts.DataDir, rep.HistoryEntries); err != nil {
-			return rep, fmt.Errorf("append history.json: %w", err)
-		}
-		// Remove completed items from plan.json so next round starts clean
-		remaining := make([]plan.PlanEntry, 0, len(p.Items))
-		for _, it := range p.Items {
-			if rep.CompletedIDs[it.ID] {
-				continue
+			if perr := persistItem(entry); perr != nil {
+				return rep, perr
 			}
-			remaining = append(remaining, it)
-		}
-		p.Items = remaining
-		if err := savePlanAtPath(opts, p); err != nil {
-			return rep, fmt.Errorf("update plan.json: %w", err)
 		}
 	}
 
 	return rep, nil
 }
 
-func executeBackupThenTrash(ctx context.Context, it plan.PlanEntry, opts Options, sessionDir string, manifest *Manifest) (plan.HistoryEntry, error) {
+func executeBackupThenTrash(ctx context.Context, it plan.PlanEntry, opts Options, ensureSession func() (string, error), manifest *Manifest, usedArchives map[string]bool) (plan.HistoryEntry, bool, error) {
 	entry := plan.HistoryEntry{
 		ID:          it.ID,
 		RuleID:      it.RuleID,
@@ -523,26 +702,36 @@ func executeBackupThenTrash(ctx context.Context, it plan.PlanEntry, opts Options
 		Status:      plan.HistoryFailed,
 	}
 
-	rawPaths := itemPaths(it)
+	rawPaths := plan.ConcretePaths(it)
 	var absPaths []string
+	seenAbs := make(map[string]bool)
 	for _, rp := range rawPaths {
 		if err := CheckRedline(opts.HomeDir, rp); err != nil {
 			entry.Error = err.Error()
-			return entry, err
+			return entry, false, err
 		}
 		abs := filepath.Clean(expandHome(opts.HomeDir, rp))
+		if seenAbs[abs] {
+			continue
+		}
 		if _, err := os.Lstat(abs); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			entry.Error = err.Error()
-			return entry, err
+			return entry, false, err
 		}
+		seenAbs[abs] = true
 		absPaths = append(absPaths, abs)
 	}
 	if len(absPaths) == 0 {
-		entry.Status = plan.HistoryCompleted
-		return entry, nil
+		return entry, true, nil
+	}
+
+	sessionDir, err := ensureSession()
+	if err != nil {
+		entry.Error = err.Error()
+		return entry, false, err
 	}
 
 	// Determine archive layout: if all share the same parent dir, tar relative to that parent dir.
@@ -576,25 +765,37 @@ func executeBackupThenTrash(ctx context.Context, it plan.PlanEntry, opts Options
 		createFlag = "-czf"
 		verifyFlag = "-tzf"
 	}
-	archiveName := sanitizeSlug(it.ID) + ext
+	baseSlug := sanitizeSlug(it.ID)
+	archiveName := baseSlug + ext
+	if usedArchives[archiveName] {
+		sum := sha256.Sum256([]byte(it.ID))
+		archiveName = fmt.Sprintf("%s-%x%s", baseSlug, sum[:4], ext)
+	}
+	for idx := 2; usedArchives[archiveName]; idx++ {
+		archiveName = fmt.Sprintf("%s-%d%s", baseSlug, idx, ext)
+	}
+	usedArchives[archiveName] = true
 	archivePath := filepath.Join(sessionDir, archiveName)
 
-	createArgs := append([]string{"tar", createFlag, archivePath, "-C", parentDir}, relNames...)
+	createArgs := append([]string{"tar", createFlag, archivePath, "-C", parentDir, "--"}, relNames...)
 	if outStr, err := opts.CommandRunnerFn(ctx, createArgs); err != nil {
+		_ = os.Remove(archivePath)
 		entry.Error = fmt.Sprintf("tar create failed: %v (%s)", err, strings.TrimSpace(outStr))
-		return entry, errors.New(entry.Error)
+		return entry, false, errors.New(entry.Error)
 	}
 
 	verifyArgs := []string{"tar", verifyFlag, archivePath}
 	if outStr, err := opts.CommandRunnerFn(ctx, verifyArgs); err != nil {
+		_ = os.Remove(archivePath)
 		entry.Error = fmt.Sprintf("tar verify failed: %v (%s)", err, strings.TrimSpace(outStr))
-		return entry, errors.New(entry.Error)
+		return entry, false, errors.New(entry.Error)
 	}
 
 	sumHex, err := fileSHA256(archivePath)
 	if err != nil {
+		_ = os.Remove(archivePath)
 		entry.Error = fmt.Sprintf("sha256 %s: %v", archivePath, err)
-		return entry, errors.New(entry.Error)
+		return entry, false, errors.New(entry.Error)
 	}
 
 	restorePath := filepath.Join(sessionDir, "restore.sh")
@@ -612,28 +813,28 @@ func executeBackupThenTrash(ctx context.Context, it plan.PlanEntry, opts Options
 	manifest.Items = append(manifest.Items, mItem)
 	if err := writeManifestAndRestore(sessionDir, manifest); err != nil {
 		entry.Error = fmt.Sprintf("write manifest/restore.sh: %v", err)
-		return entry, errors.New(entry.Error)
+		return entry, false, errors.New(entry.Error)
 	}
 
 	// Only after archive + tar -tf + SHA-256 + manifest.json + restore.sh all succeed -> Trash sources!
 	for _, ap := range absPaths {
 		if err := opts.TrashFn(ap); err != nil {
 			entry.Error = fmt.Sprintf("archive saved at %s, but trash %s failed: %v", archivePath, ap, err)
-			return entry, errors.New(entry.Error)
+			return entry, false, errors.New(entry.Error)
 		}
 	}
 
 	manifest.Items[len(manifest.Items)-1].Trashed = true
 	if err := writeManifestAndRestore(sessionDir, manifest); err != nil {
 		entry.Error = fmt.Sprintf("update manifest trashed state: %v", err)
-		return entry, errors.New(entry.Error)
+		return entry, false, errors.New(entry.Error)
 	}
 
 	entry.Status = plan.HistoryCompleted
 	entry.ArchivePath = archivePath
 	entry.SHA256 = sumHex
 	entry.RestorePath = restorePath
-	return entry, nil
+	return entry, false, nil
 }
 
 func writeManifestAndRestore(sessionDir string, m *Manifest) error {
@@ -683,15 +884,38 @@ func savePlanAtPath(opts Options, p *plan.Plan) error {
 }
 
 func atomicWriteMode(target string, data []byte, mode os.FileMode) error {
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
-		_ = os.Remove(tmp)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	return os.Rename(tmp, target)
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func fileSHA256(path string) (string, error) {
@@ -788,23 +1012,16 @@ func normalizeOptions(opts Options) Options {
 }
 
 func resolveBackupRoot(p *plan.Plan, opts Options) string {
+	var raw string
 	if strings.TrimSpace(opts.BackupRoot) != "" {
-		return strings.TrimSpace(opts.BackupRoot)
+		raw = strings.TrimSpace(opts.BackupRoot)
+	} else if p != nil && strings.TrimSpace(p.BackupRoot) != "" {
+		raw = strings.TrimSpace(p.BackupRoot)
 	}
-	if p != nil && strings.TrimSpace(p.BackupRoot) != "" {
-		return strings.TrimSpace(p.BackupRoot)
+	if raw == "" {
+		return ""
 	}
-	return ""
-}
-
-func itemPaths(it plan.PlanEntry) []string {
-	if len(it.Paths) > 0 {
-		return it.Paths
-	}
-	if it.DisplayPath != "" && !strings.HasPrefix(it.DisplayPath, "[") {
-		return []string{it.DisplayPath}
-	}
-	return nil
+	return filepath.Clean(expandHome(opts.HomeDir, raw))
 }
 
 func isFATOrExFAT(fsType string) bool {

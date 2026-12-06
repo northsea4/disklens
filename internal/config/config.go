@@ -87,18 +87,45 @@ func Load(path string) (*Config, error) {
 
 // Save writes config atomically to path.
 func Save(path string, cfg *Config) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	out, err := yaml.Marshal(cfg)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, ".config.yaml.tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // AddIgnore appends or updates an ignore rule cleanly.
@@ -116,6 +143,9 @@ func (c *Config) AddIgnore(rule IgnoreRule) error {
 	}
 	if strings.TrimSpace(rule.Match) == "" {
 		return fmt.Errorf("ignore match pattern must not be empty")
+	}
+	if rule.WarnAboveGB < 0 || rule.WarnGrowthGB < 0 {
+		return fmt.Errorf("ignore watchdog thresholds must be non-negative")
 	}
 	if rule.CreatedAt == "" {
 		rule.CreatedAt = time.Now().Format("2006-01-02")
@@ -229,8 +259,14 @@ func matchGlob(pattern, path string) bool {
 	if len(parts) == 2 {
 		prefix := strings.TrimSuffix(parts[0], "/")
 		suffix := strings.TrimPrefix(parts[1], "/")
-		if prefix != "" && !strings.HasPrefix(path, prefix) {
-			return false
+		if prefix != "" {
+			if prefix == "/" {
+				if !strings.HasPrefix(path, "/") {
+					return false
+				}
+			} else if path != prefix && !strings.HasPrefix(path, prefix+"/") {
+				return false
+			}
 		}
 		if suffix == "" {
 			return true

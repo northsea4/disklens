@@ -54,31 +54,39 @@ func Save(dataDir string, snap *Snapshot, maxKeep int) (string, error) {
 	}
 
 	outPath := filepath.Join(sdir, snap.ID+".json.gz")
-	tmpPath := outPath + ".tmp"
-	f, err := os.Create(tmpPath)
+	f, err := os.CreateTemp(sdir, "."+snap.ID+".json.gz.tmp-*")
 	if err != nil {
 		return "", err
 	}
+	tmpPath := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	gz := gzip.NewWriter(f)
 	enc := json.NewEncoder(gz)
 	if err := enc.Encode(snap); err != nil {
 		_ = gz.Close()
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
 		return "", err
 	}
 	if err := gz.Close(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
 		return "", err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
 		return "", err
 	}
 	if err := os.Rename(tmpPath, outPath); err != nil {
 		return "", err
 	}
+	cleanup = false
 
 	if maxKeep > 0 {
 		_ = pruneOld(sdir, maxKeep)

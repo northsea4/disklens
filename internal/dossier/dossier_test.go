@@ -219,3 +219,28 @@ func TestMergeFindingsIgnoreWatchdogAndSort(t *testing.T) {
 		t.Fatalf("expected ~/dev/big/data not to be ignored, got %+v", big)
 	}
 }
+
+func TestRedactUsernamePreservesStandardFolders(t *testing.T) {
+	if got := redactUsername("/Users/dev", "~/dev/my-device/cache"); got != "~/dev/my-device/cache" {
+		t.Fatalf("unexpected redaction when username is dev: %q", got)
+	}
+	if got := redactUsername("/Users/alice", "~/work/alice/alice-notes"); got != "~/work/<user>/alice-notes" {
+		t.Fatalf("expected exact path segment redaction without substring corruption, got %q", got)
+	}
+
+	// MergeFindings must still resolve <user>-redacted path back to snapshot directory
+	home := "/Users/alice"
+	target := filepath.Join(home, "work/alice/cache")
+	snap := &snapshot.Snapshot{
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{{Path: target, Phys: 2 << 30, Files: 10}},
+		},
+	}
+	gotItems := MergeFindings(nil, snap, map[string]int64{}, config.DefaultConfig(), map[string]Finding{
+		"~/work/<user>/cache": {Path: "~/work/<user>/cache", Title: "Work Cache", Risk: "review", ReDownloadCost: "low", ActionMode: "trash", RecommendedAction: "keep", Explain: "x"},
+	})
+	if len(gotItems) != 1 || gotItems[0].DisplayPath != "~/work/alice/cache" {
+		t.Fatalf("expected MergeFindings to resolve <user> back to ~/work/alice/cache, got %+v", gotItems)
+	}
+}

@@ -5,9 +5,21 @@
 
 int dl_trash_item(const char *path, char *err_buf, int err_buf_len) {
     @autoreleasepool {
-        if (!path) return -1;
+        if (!path) {
+            if (err_buf && err_buf_len > 0) {
+                strncpy(err_buf, "null path", (size_t)err_buf_len - 1);
+                err_buf[err_buf_len - 1] = '\0';
+            }
+            return -1;
+        }
         NSString *nsPath = [NSString stringWithUTF8String:path];
-        if (!nsPath) return -1;
+        if (!nsPath) {
+            if (err_buf && err_buf_len > 0) {
+                strncpy(err_buf, "invalid UTF-8 path", (size_t)err_buf_len - 1);
+                err_buf[err_buf_len - 1] = '\0';
+            }
+            return -1;
+        }
         NSURL *url = [NSURL fileURLWithPath:nsPath];
         NSURL *resultingURL = nil;
         NSError *err = nil;

@@ -116,3 +116,22 @@ func TestScanTargetListReportsNonNotExistErrors(t *testing.T) {
 		t.Fatalf("expected 2 warning progress messages, got %d (%v)", warnCount, progress)
 	}
 }
+
+func TestScanPathSkipsExcludedRoot(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "big.bin"), make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ScanPath(tmp, Options{
+		MinDirBytes:  100,
+		MinFileBytes: 100,
+		Threads:      2,
+		Excludes:     []string{tmp},
+	})
+	if err != nil {
+		t.Fatalf("ScanPath on excluded root failed: %v", err)
+	}
+	if res.TotalFiles != 0 || len(res.Dirs) != 0 {
+		t.Fatalf("expected empty scan result when root is in Excludes, got %+v", res)
+	}
+}

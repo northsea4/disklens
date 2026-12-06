@@ -88,3 +88,19 @@ func TestApplyCmdDryRunAndRedlineReject(t *testing.T) {
 		t.Fatalf("expected apply dry-run to reject redline ~/.ssh")
 	}
 }
+
+func TestImportFindingsRejectsEmptyObjectWithoutFindingsKey(t *testing.T) {
+	tmp := t.TempDir()
+	badFile := filepath.Join(tmp, "empty-obj.json")
+	if err := os.WriteFile(badFile, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origData := flagDataDir
+	defer func() { flagDataDir = origData }()
+	flagDataDir = filepath.Join(tmp, "data")
+
+	cmd := newImportFindingsCmd()
+	if err := cmd.RunE(cmd, []string{badFile}); err == nil {
+		t.Fatalf("expected import-findings to reject {} without findings key")
+	}
+}

@@ -184,10 +184,23 @@ static bool inode_insert(ScanCtx *c, uint64_t dev, uint64_t ino) {
 static void record_large_file(ScanCtx *c, const char *path, uint64_t phys, uint64_t app, int64_t mtime) {
     pthread_mutex_lock(&c->lf_mu);
     if (c->lf_len == c->lf_cap) {
-        c->lf_cap = c->lf_cap ? c->lf_cap * 2 : 512;
-        c->large_files = (LargeFile *)realloc(c->large_files, c->lf_cap * sizeof(LargeFile));
+        size_t ncap = c->lf_cap ? c->lf_cap * 2 : 512;
+        LargeFile *nlf = (LargeFile *)realloc(c->large_files, ncap * sizeof(LargeFile));
+        if (!nlf) {
+            __sync_fetch_and_add(&c->err_count, 1);
+            pthread_mutex_unlock(&c->lf_mu);
+            return;
+        }
+        c->large_files = nlf;
+        c->lf_cap = ncap;
     }
-    c->large_files[c->lf_len].path = strdup(path);
+    char *dup = strdup(path);
+    if (!dup) {
+        __sync_fetch_and_add(&c->err_count, 1);
+        pthread_mutex_unlock(&c->lf_mu);
+        return;
+    }
+    c->large_files[c->lf_len].path = dup;
     c->large_files[c->lf_len].phys = phys;
     c->large_files[c->lf_len].app = app;
     c->large_files[c->lf_len].mtime = mtime;
@@ -208,8 +221,14 @@ static DirNode *dir_node_new(const char *path, DirNode *parent, int depth, int64
 static void dir_node_add_child(DirNode *parent, DirNode *child) {
     pthread_mutex_lock(&parent->mu);
     if (parent->child_len == parent->child_cap) {
-        parent->child_cap = parent->child_cap ? parent->child_cap * 2 : 8;
-        parent->children = (DirNode **)realloc(parent->children, parent->child_cap * sizeof(DirNode *));
+        size_t ncap = parent->child_cap ? parent->child_cap * 2 : 8;
+        DirNode **nc = (DirNode **)realloc(parent->children, ncap * sizeof(DirNode *));
+        if (!nc) {
+            pthread_mutex_unlock(&parent->mu);
+            return;
+        }
+        parent->children = nc;
+        parent->child_cap = ncap;
     }
     parent->children[parent->child_len++] = child;
     pthread_mutex_unlock(&parent->mu);
@@ -552,20 +571,23 @@ int dl_fast_scan(
 
     double t0 = now_ms();
     DirNode *root = dir_node_new(root_path, NULL, 0, st.st_mtime);
-    q_push(&ctx, root);
+    bool skip_root = should_skip_path(&ctx, root_path);
+    if (!skip_root) {
+        q_push(&ctx, root);
 
-    pthread_t *threads = (pthread_t *)malloc((size_t)nthreads * sizeof(pthread_t));
-    for (int i = 0; i < nthreads; i++) {
-        pthread_create(&threads[i], NULL, worker_main, &ctx);
-    }
-    for (int i = 0; i < nthreads; i++) {
-        pthread_join(threads[i], NULL);
-    }
-    free(threads);
+        pthread_t *threads = (pthread_t *)malloc((size_t)nthreads * sizeof(pthread_t));
+        for (int i = 0; i < nthreads; i++) {
+            pthread_create(&threads[i], NULL, worker_main, &ctx);
+        }
+        for (int i = 0; i < nthreads; i++) {
+            pthread_join(threads[i], NULL);
+        }
+        free(threads);
 
-    rollup(root);
-    if (ctx.lf_len > 1) {
-        qsort(ctx.large_files, ctx.lf_len, sizeof(LargeFile), cmp_lf_desc);
+        rollup(root);
+        if (ctx.lf_len > 1) {
+            qsort(ctx.large_files, ctx.lf_len, sizeof(LargeFile), cmp_lf_desc);
+        }
     }
     double elapsed_ms = now_ms() - t0;
 
@@ -585,7 +607,9 @@ int dl_fast_scan(
     fprintf(f, "  \"total_dirs\": %" PRIu64 ",\n", ctx.dir_count);
     fprintf(f, "  \"errors\": %" PRIu64 ",\n", ctx.err_count);
     fprintf(f, "  \"dirs\": [\n");
-    dump_dirs_flat(&ctx, f, root);
+    if (!skip_root) {
+        dump_dirs_flat(&ctx, f, root);
+    }
     fprintf(f, "\n  ],\n");
     fprintf(f, "  \"large_files\": [\n");
     for (size_t i = 0; i < ctx.lf_len; i++) {

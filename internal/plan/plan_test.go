@@ -24,6 +24,36 @@ func TestPlanValidateSaveAndLoad(t *testing.T) {
 		t.Fatalf("expected redline non-keep action to be rejected")
 	}
 
+	// Multi-item summary display path without concrete Paths rejected
+	err = SavePlan(dir, &Plan{
+		Items: []PlanEntry{{ID: "summary-only", Action: ActionTrash, DisplayPath: "~/Library/Caches/Foo (+2 项)"}},
+	})
+	if err == nil {
+		t.Fatalf("expected summary-only DisplayPath without Paths to be rejected")
+	}
+
+	// Duplicate IDs rejected
+	err = SavePlan(dir, &Plan{
+		Items: []PlanEntry{
+			{ID: "dup", Action: ActionTrash, DisplayPath: "~/Library/Caches/A", Paths: []string{"~/Library/Caches/A"}},
+			{ID: "dup", Action: ActionTrash, DisplayPath: "~/Library/Caches/B", Paths: []string{"~/Library/Caches/B"}},
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected duplicate plan item IDs to be rejected")
+	}
+
+	// Literal directory name containing " (+" (without " 项)") stays valid
+	if len(ConcretePaths(PlanEntry{DisplayPath: "~/Downloads/notes (+1)"})) != 1 {
+		t.Fatalf("expected literal folder name with (+1) to stay actionable")
+	}
+	if len(ConcretePaths(PlanEntry{DisplayPath: "[CLI命令] pnpm store prune"})) != 0 {
+		t.Fatalf("expected [CLI命令] placeholder to have no concrete paths")
+	}
+	if len(ConcretePaths(PlanEntry{Paths: []string{"  ", ""}})) != 0 {
+		t.Fatalf("expected whitespace-only Paths slice to yield empty concrete paths")
+	}
+
 	// Valid plan saves and reloads
 	err = SavePlan(dir, &Plan{
 		SnapshotID: "2026-12-06T12-00-00",
