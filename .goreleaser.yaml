@@ -47,11 +47,42 @@ checksum:
   name_template: checksums.txt
 
 changelog:
+  use: github
   sort: asc
+  groups:
+    - title: "✨ 新功能"
+      regexp: '^.*?feat(\([^)]+\))?!?:.+$'
+      order: 0
+    - title: "🐛 问题修复"
+      regexp: '^.*?fix(\([^)]+\))?!?:.+$'
+      order: 1
+    - title: "⚡ 性能与重构"
+      regexp: '^.*?(perf|refactor)(\([^)]+\))?!?:.+$'
+      order: 2
+    - title: "📦 其他变更"
+      order: 999
   filters:
     exclude:
-      - "^docs:"
-      - "^test:"
+      - '^docs(\([^)]+\))?:'
+      - '^test(\([^)]+\))?:'
+      - '^chore(\([^)]+\))?:'
+      - '^style(\([^)]+\))?:'
+      - '^ci(\([^)]+\))?:'
+      - '^Merge pull request'
+      - '^Merge branch'
+
+release:
+  footer: |
+    ---
+
+    ### 📦 安装与升级
+
+    ```bash
+    # Homebrew（推荐）
+    brew install --cask northsea4/tap/disklens
+    ```
+
+    或下载下方对应架构压缩包（Apple Silicon 选 `darwin_arm64`，Intel 选 `darwin_amd64`），解压后将 `disklens` 放入 `PATH`。
 
 homebrew_casks:
   - name: disklens
