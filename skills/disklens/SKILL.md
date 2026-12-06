@@ -13,6 +13,16 @@ description: Use when analyzing or freeing macOS disk space with disklens, inspe
 2. **保护用户隐私**：调用 `disklens dossier` 默认加 `--redact`（脱敏用户名）；切勿把 `~/.ssh`、`~/.gnupg`、钥匙串、微信/QQ 聊天库、浏览器个人数据或无关私人文件内容上传至外部上下文。
 3. **重下成本优先于大小**：区分 `zero`（本地编译产物/解压缓存）、`low`（npm/pip/Homebrew 下载包）、`high`（Android NDK/Playwright 内核/大模型权重）与 `irreplaceable`（数据库、聊天记录、iPhone MobileSync 备份、文档）。
 
+## 前置检查：确认 CLI 已安装
+
+开始第 1 步前，先确认本机 `PATH` 中已可执行 `disklens`：
+```bash
+command -v disklens && disklens --version
+```
+若未找到命令，暂停后续步骤并提示用户先任选其一安装：
+- **Homebrew（推荐）**：`brew install northsea4/tap/disklens`
+- **本地源码安装**：在 `disklens` 仓库根目录运行 `make install`（或开发期 `make link`），自动安装到 `~/.local/bin/disklens`（需确保 `~/.local/bin` 已加入 `PATH`）。
+
 ## 标准 5 步协作流程
 
 ### 第 1 步：采集只读快照并查看现状

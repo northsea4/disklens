@@ -10,27 +10,33 @@
 
 ## 安装与构建
 
-### 源码单二进制构建（推荐）
+### Homebrew（macOS 推荐）
+
+```bash
+brew install northsea4/tap/disklens
+```
+
+（需先发布带 `v*` tag 的 GitHub Release，并配置 `northsea4/homebrew-tap` 仓库与 `HOMEBREW_TAP_GITHUB_TOKEN` Secret，详见 `.github/workflows/release.yml` 与 `.goreleaser.yaml`。）
+
+### 源码构建与本机安装
 
 依赖：Go 1.24+（需开启 CGO 与 Xcode Command Line Tools）、Node.js 20+、`pnpm` 10+。
 
 ```bash
 git clone https://github.com/northsea4/disklens.git
 cd disklens
+
+# 构建单二进制至 ./bin/disklens（自动构建 web/ 前端并嵌入）
 make build
-```
 
-一条命令完成 `web/` 前端构建、`internal/server/dist/` 嵌入与 `./bin/disklens` 单二进制编译。也可安装到 `PATH`：
+# 安装稳定副本到 ~/.local/bin/disklens（可通过 INSTALL_DIR=/usr/local/bin 覆盖）
+make install
 
-```bash
-install -m 0755 ./bin/disklens /usr/local/bin/disklens
-```
+# 或开发期软链到 ~/.local/bin/disklens（后续 make build / make build-go 自动生效）
+make link
 
-### Homebrew（Tap 模板）
-
-```bash
-# 本地编译后安装或后续发布至 homebrew-tap
-brew install --build-from-source ./Formula/disklens.rb   # 若自建 Tap: brew install northsea4/tap/disklens
+# 卸载
+make uninstall
 ```
 
 ## 5 步标准使用流程

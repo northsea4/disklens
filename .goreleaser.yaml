@@ -1,0 +1,66 @@
+version: 2
+
+project_name: disklens
+
+before:
+  hooks:
+    - make build-web
+
+builds:
+  - id: disklens-darwin-arm64
+    main: ./cmd/disklens
+    binary: disklens
+    goos:
+      - darwin
+    goarch:
+      - arm64
+    env:
+      - CGO_ENABLED=1
+      - CC=clang -arch arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+  - id: disklens-darwin-amd64
+    main: ./cmd/disklens
+    binary: disklens
+    goos:
+      - darwin
+    goarch:
+      - amd64
+    env:
+      - CGO_ENABLED=1
+      - CC=clang -arch x86_64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - skills/disklens/SKILL.md
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+
+homebrew_casks:
+  - name: disklens
+    homepage: https://github.com/northsea4/disklens
+    description: Agent-native, human-reviewed macOS disk analyzer & safe cleanup engine
+    binaries:
+      - disklens
+    directory: Casks
+    repository:
+      owner: northsea4
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    skip_upload: "{{ if .Env.HOMEBREW_TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"

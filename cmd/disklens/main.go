@@ -26,6 +26,7 @@ import (
 const gib = 1024.0 * 1024.0 * 1024.0
 
 var (
+	version     = "dev"
 	flagConfig  string
 	flagDataDir string
 )
@@ -33,8 +34,9 @@ var (
 func main() {
 	home, _ := os.UserHomeDir()
 	rootCmd := &cobra.Command{
-		Use:   "disklens",
-		Short: "Agent-native, human-reviewed macOS disk analyzer & safe cleanup engine",
+		Use:     "disklens",
+		Short:   "Agent-native, human-reviewed macOS disk analyzer & safe cleanup engine",
+		Version: version,
 	}
 	rootCmd.PersistentFlags().StringVar(&flagConfig, "config", config.DefaultConfigPath(home), "Path to config.yaml")
 	rootCmd.PersistentFlags().StringVar(&flagDataDir, "data-dir", config.DefaultDataDir(home), "Path to data directory")
