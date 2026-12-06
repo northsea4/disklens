@@ -1,0 +1,369 @@
+package dossier
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/northsea4/disklens/internal/macos"
+	"github.com/northsea4/disklens/internal/rules"
+	"github.com/northsea4/disklens/internal/scanner"
+	"github.com/northsea4/disklens/internal/snapshot"
+)
+
+// Finding represents an Agent-authored semantic explanation persisted across snapshots.
+type Finding struct {
+	Path              string `json:"path"`
+	Title             string `json:"title"`
+	OwnerApp          string `json:"owner_app,omitempty"`
+	Category          string `json:"category"`
+	Risk              string `json:"risk"`             // safe | review | backup | redline
+	ReDownloadCost    string `json:"re_download_cost"` // zero | low | high | irreplaceable
+	ActionMode        string `json:"action_mode"`      // trash | backup_recommended | redline
+	RecommendedAction string `json:"recommended_action"`
+	Explain           string `json:"explain"`
+	AnalyzedAt        string `json:"analyzed_at,omitempty"`
+}
+
+type FindingsFile struct {
+	UpdatedAt string    `json:"updated_at"`
+	Findings  []Finding `json:"findings"`
+}
+
+// Suspect is a privacy-safe metadata dossier entry sent to an AI Agent for identification.
+type Suspect struct {
+	Path             string   `json:"path"`
+	PhysGB           float64  `json:"phys_gb"`
+	DeltaGB          float64  `json:"delta_gb"`
+	Files            uint64   `json:"files"`
+	MTime            string   `json:"mtime"`
+	LocalizedName    string   `json:"localized_name,omitempty"`
+	TopChildren      []string `json:"top_children"`
+	MatchedAppsHint  []string `json:"matched_apps_hint,omitempty"`
+	SuspectedOrphan  bool     `json:"suspected_orphan,omitempty"`
+}
+
+type Dossier struct {
+	GeneratedAt    string   `json:"generated_at"`
+	SnapshotID     string   `json:"snapshot_id"`
+	Redacted       bool     `json:"redacted"`
+	InstalledCount int      `json:"installed_app_count"`
+	Suspects       []Suspect `json:"suspects"`
+	Instructions   string   `json:"instructions"`
+}
+
+func FindingsPath(dataDir string) string {
+	return filepath.Join(dataDir, "findings.json")
+}
+
+func LoadFindings(dataDir string) (map[string]Finding, error) {
+	out := make(map[string]Finding)
+	p := FindingsPath(dataDir)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
+		}
+		return nil, err
+	}
+	var ff FindingsFile
+	if err := json.Unmarshal(raw, &ff); err != nil {
+		return nil, err
+	}
+	for _, f := range ff.Findings {
+		out[f.Path] = f
+	}
+	return out, nil
+}
+
+func SaveFindings(dataDir string, findings []Finding) error {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	existing, _ := LoadFindings(dataDir)
+	now := time.Now().Format(time.RFC3339)
+	for _, f := range findings {
+		if f.AnalyzedAt == "" {
+			f.AnalyzedAt = now
+		}
+		existing[f.Path] = f
+	}
+	merged := make([]Finding, 0, len(existing))
+	for _, f := range existing {
+		merged = append(merged, f)
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Path < merged[j].Path })
+
+	ff := FindingsFile{UpdatedAt: now, Findings: merged}
+	raw, err := json.MarshalIndent(ff, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := FindingsPath(dataDir) + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, FindingsPath(dataDir))
+}
+
+// BuildDossier extracts top-N unexplained large directories (excluding already covered
+// rule paths and already-cached findings) with privacy-safe metadata only.
+func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[string]bool, cached map[string]Finding, topN int, minBytes uint64, redact bool) *Dossier {
+	if topN <= 0 {
+		topN = 25
+	}
+	if minBytes == 0 {
+		minBytes = 200 * 1024 * 1024
+	}
+	home := snap.System.HomeDir
+	skipRoots := map[string]bool{
+		"/": true, "/Applications": true, "/Library": true, "/opt": true, "/private": true, "/private/var": true,
+		home: true,
+		filepath.Join(home, "Library"):                     true,
+		filepath.Join(home, "Library/Application Support"): true,
+		filepath.Join(home, "Library/Caches"):              true,
+		filepath.Join(home, "Library/Containers"):          true,
+		filepath.Join(home, "Library/Group Containers"):    true,
+		filepath.Join(home, "dev"):                         true,
+		filepath.Join(home, "Documents"):                   true,
+		filepath.Join(home, "Downloads"):                   true,
+	}
+
+	// Helper: check if >=70% of dir's bytes are already explained by covered descendants
+	dirPhys := make(map[string]uint64, len(snap.Scan.Dirs))
+	for _, d := range snap.Scan.Dirs {
+		dirPhys[d.Path] = d.Phys
+	}
+	isMostlyCovered := func(dirPath string, total uint64) bool {
+		if total == 0 {
+			return true
+		}
+		prefix := dirPath + "/"
+		var cov uint64
+		// Sum top-most covered descendants under dirPath
+		var desc []string
+		for cp := range covered {
+			if strings.HasPrefix(cp, prefix) {
+				desc = append(desc, cp)
+			}
+		}
+		sort.Strings(desc)
+		var kept []string
+		for _, dp := range desc {
+			nested := false
+			for _, k := range kept {
+				if strings.HasPrefix(dp, k+"/") {
+					nested = true
+					break
+				}
+			}
+			if !nested {
+				kept = append(kept, dp)
+				cov += dirPhys[dp]
+			}
+		}
+		return float64(cov)/float64(total) >= 0.70
+	}
+
+	// Pick candidate directories at actionable granularity (e.g. direct children of
+	// ~/Library/*, ~, ~/Downloads, ~/Documents, ~/dev/*, /opt/homebrew/Cellar)
+	var cands []scanner.DirEntry
+	for _, d := range snap.Scan.Dirs {
+		if d.Phys < minBytes || skipRoots[d.Path] || covered[d.Path] {
+			continue
+		}
+		if !isActionableGranularity(home, d.Path) {
+			continue
+		}
+		if isMostlyCovered(d.Path, d.Phys) {
+			continue
+		}
+		cPath := contractHome(home, d.Path)
+		if _, ok := cached[cPath]; ok {
+			continue
+		}
+		cands = append(cands, d)
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].Phys > cands[j].Phys })
+	if len(cands) > topN {
+		cands = cands[:topN]
+	}
+
+	suspects := make([]Suspect, 0, len(cands))
+	for _, d := range cands {
+		rel := contractHome(home, d.Path)
+		dispPath := rel
+		if redact {
+			dispPath = strings.ReplaceAll(dispPath, filepath.Base(home), "<user>")
+		}
+		topChildren := listTopChildren(d.Path, 10)
+		baseName := filepath.Base(d.Path)
+		loc := ""
+		if filepath.Dir(d.Path) == filepath.Join(home, "Library/Containers") {
+			loc = snap.System.ContainerNames[baseName]
+			if loc == "" {
+				loc = macos.DisplayName(d.Path)
+			}
+		}
+		hints := fuzzyMatchApps(baseName, loc, snap.System.InstalledApps)
+		suspects = append(suspects, Suspect{
+			Path:            dispPath,
+			PhysGB:          float64(int(float64(d.Phys)/(1<<30)*100+0.5)) / 100.0,
+			DeltaGB:         float64(int(float64(deltas[d.Path])/(1<<30)*100+0.5)) / 100.0,
+			Files:           d.Files,
+			MTime:           time.Unix(d.MTime, 0).Format("2006-01-02"),
+			LocalizedName:   loc,
+			TopChildren:     topChildren,
+			MatchedAppsHint: hints,
+			SuspectedOrphan: len(hints) == 0 && strings.HasPrefix(d.Path, filepath.Join(home, "Library")+"/"),
+		})
+	}
+
+	return &Dossier{
+		GeneratedAt:    time.Now().Format(time.RFC3339),
+		SnapshotID:     snap.ID,
+		Redacted:       redact,
+		InstalledCount: len(snap.System.InstalledApps),
+		Suspects:       suspects,
+		Instructions:   "Analyze each suspect directory using only its metadata and return a JSON array of Finding objects for `disklens import-findings`.",
+	}
+}
+
+func isActionableGranularity(home, p string) bool {
+	parent := filepath.Dir(p)
+	actionableParents := map[string]bool{
+		home: true,
+		filepath.Join(home, "Library/Application Support"): true,
+		filepath.Join(home, "Library/Caches"):              true,
+		filepath.Join(home, "Library/Containers"):          true,
+		filepath.Join(home, "Library/Group Containers"):    true,
+		filepath.Join(home, "Downloads"):                   true,
+		filepath.Join(home, "Documents"):                   true,
+		"/Applications":                                    true,
+		"/opt":                                             true,
+	}
+	if actionableParents[parent] {
+		return true
+	}
+	// Also depth-2 under ~/dev (e.g., ~/dev/MAMP/db)
+	devPrefix := filepath.Join(home, "dev") + "/"
+	if strings.HasPrefix(p, devPrefix) {
+		rest := p[len(devPrefix):]
+		return strings.Count(rest, "/") == 1
+	}
+	return false
+}
+
+func listTopChildren(dir string, limit int) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		name := e.Name()
+		if name == ".DS_Store" {
+			continue
+		}
+		if e.IsDir() {
+			name += "/"
+		}
+		names = append(names, name)
+		if len(names) >= limit {
+			break
+		}
+	}
+	return names
+}
+
+func fuzzyMatchApps(folderName, localized string, apps []macos.InstalledApp) []string {
+	fl := strings.ToLower(folderName)
+	ll := strings.ToLower(localized)
+	var hits []string
+	for _, a := range apps {
+		nl := strings.ToLower(a.Name)
+		dl := strings.ToLower(a.DisplayName)
+		bl := strings.ToLower(a.BundleID)
+		if (len(nl) >= 4 && (strings.Contains(fl, nl) || strings.Contains(nl, fl))) ||
+			(len(bl) >= 5 && (strings.Contains(fl, bl) || strings.Contains(bl, fl))) ||
+			(ll != "" && (ll == nl || ll == dl)) {
+			hits = append(hits, a.Name)
+			if len(hits) >= 3 {
+				break
+			}
+		}
+	}
+	return hits
+}
+
+func contractHome(home, p string) string {
+	if strings.HasPrefix(p, home+"/") {
+		return "~" + p[len(home):]
+	}
+	return p
+}
+
+// MergeFindings overlays cached Agent findings onto existing ReviewItems (or adds new ones).
+func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map[string]int64, cached map[string]Finding) []rules.ReviewItem {
+	if len(cached) == 0 {
+		return items
+	}
+	home := snap.System.HomeDir
+	dirMap := make(map[string]scanner.DirEntry, len(snap.Scan.Dirs))
+	for _, d := range snap.Scan.Dirs {
+		dirMap[d.Path] = d
+	}
+
+	idxByPath := make(map[string]int, len(items))
+	for i, it := range items {
+		idxByPath[it.DisplayPath] = i
+		for _, p := range it.Paths {
+			idxByPath[p] = i
+		}
+	}
+
+	for path, f := range cached {
+		if idx, exists := idxByPath[path]; exists {
+			// Enrich suspected-orphan / generic items with Agent explanation
+			if items[idx].Source == "orphan" {
+				items[idx].Title = f.Title
+				items[idx].Explain = f.Explain
+				items[idx].Risk = f.Risk
+				items[idx].ReDownloadCost = f.ReDownloadCost
+				items[idx].ActionMode = f.ActionMode
+				items[idx].DefaultAction = f.RecommendedAction
+				items[idx].Source = "agent"
+			}
+			continue
+		}
+		abs := path
+		if strings.HasPrefix(path, "~/") {
+			abs = filepath.Join(home, path[2:])
+		}
+		d, ok := dirMap[abs]
+		if !ok || d.Phys == 0 {
+			continue
+		}
+		items = append(items, rules.ReviewItem{
+			ID:             "agent-" + strings.ReplaceAll(strings.TrimPrefix(path, "~/"), "/", "_"),
+			Source:         "agent",
+			Title:          f.Title,
+			Category:       f.Category,
+			Risk:           f.Risk,
+			ReDownloadCost: f.ReDownloadCost,
+			ActionMode:     f.ActionMode,
+			DefaultAction:  f.RecommendedAction,
+			DisplayPath:    path,
+			Paths:          []string{path},
+			Explain:        f.Explain,
+			PhysBytes:      d.Phys,
+			DeltaBytes:     deltas[abs],
+			Files:          d.Files,
+			MTime:          time.Unix(d.MTime, 0).Format("2006-01-02"),
+		})
+	}
+	return items
+}

@@ -1,0 +1,18 @@
+# Build artifacts
+/bin/
+/disklens
+*.test
+*.out
+*.dSYM/
+
+# Frontend build & deps
+web/node_modules/
+web/dist/
+internal/server/dist/*
+!internal/server/dist/.gitkeep
+
+# Local runtime data & IDE
+.DS_Store
+.idea/
+.vscode/
+*.log

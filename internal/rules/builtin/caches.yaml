@@ -1,0 +1,163 @@
+rules:
+  - id: npm-cache
+    title: npm 全局下载缓存 (~/.npm)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: trash
+    paths: ["~/.npm"]
+    explain: "包含 _cacache 下载缓存与 _npx 临时解包；不影响已安装的 -g 全局命令和现有项目 node_modules。"
+
+  - id: pnpm-store-prune
+    title: pnpm 孤立包清理 (pnpm store prune)
+    category: 命令专清 (CLI)
+    risk: safe
+    re_download_cost: zero
+    action_mode: cli_direct
+    default_action: keep
+    paths: ["~/Library/pnpm"]
+    command: "pnpm store prune"
+    explain: "只移除没有任何项目硬链接引用的孤立旧包，活跃项目 0 重下成本。注意：官方命令直接释放，不进废纸篓。"
+
+  - id: pnpm-meta-cache
+    title: pnpm 元数据缓存 (Caches/pnpm)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Caches/pnpm"]
+    explain: "pnpm 下载元数据缓存，清理后按需自动重建。"
+
+  - id: uv-cache
+    title: uv Python 包缓存 (~/.cache/uv)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: trash
+    paths: ["~/.cache/uv"]
+    explain: "uv 积累的 Python wheel 与解包缓存，不影响已建好的 .venv，重下速度极快。"
+
+  - id: pip-cache
+    title: pip 下载缓存 (Caches/pip)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Caches/pip"]
+    explain: "pip 历次安装包留下的下载缓存，100% 可重建。"
+
+  - id: gradle-transforms
+    title: Gradle 本地解压转换缓存 (不含依赖本体)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: trash
+    paths: ["~/.gradle/caches"]
+    preserve: ["modules-2", "journal-1"]
+    explain: "【零重下成本】各版本 Gradle 把 .aar/.jar 解压转 dex 膨胀出来的本地缓存。自动保留 modules-2 依赖与 gradle.properties，删后无需联网重下。"
+
+  - id: gradle-wrapper-dists
+    title: Gradle 多版本发行包 (~/.gradle/wrapper/dists)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: trash
+    paths: ["~/.gradle/wrapper/dists"]
+    explain: "【低重下成本】各项目历史上拉取的多个 Gradle 发行版解压目录；删后跑 ./gradlew 仅重下当前项目用的那 1 个版本（~150MB）。"
+
+  - id: gradle-modules-2
+    title: Gradle 第三方依赖压缩包本体 (modules-2)
+    category: 包管理与构建缓存
+    risk: review
+    re_download_cost: high
+    action_mode: trash
+    default_action: keep
+    paths: ["~/.gradle/caches/modules-2"]
+    explain: "真正从网上下下来的 .jar/.aar 依赖本体，重下较慢，默认建议保留。"
+
+  - id: go-build-cache
+    title: Go 编译中间缓存 (go-build)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Caches/go-build"]
+    explain: "【零重下成本】Go 编译产生的纯本地中间对象缓存，安全可清。"
+
+  - id: go-modcache
+    title: Go Modules 下载缓存 (go clean -modcache)
+    category: 命令专清 (CLI)
+    risk: safe
+    re_download_cost: low
+    action_mode: cli_direct
+    default_action: keep
+    paths: ["~/go/pkg/mod"]
+    command: "go clean -modcache"
+    explain: "Go 模块缓存（默认只读 0444 权限）。使用官方 go clean -modcache 可自动解权避免卡废纸篓。注意：直接释放，不进废纸篓。"
+
+  - id: goimports-cache
+    title: goimports 索引缓存
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Caches/goimports"]
+    explain: "Go 格式化工具本地缓存，安全可清。"
+
+  - id: pub-cache
+    title: Flutter / Dart Pub 缓存 (~/.pub-cache)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: keep
+    paths: ["~/.pub-cache"]
+    explain: "Flutter/Dart 依赖包缓存，删后执行 flutter pub get 可重新拉取。"
+
+  - id: homebrew-cache
+    title: Homebrew 下载缓存 (Caches/Homebrew)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Caches/Homebrew"]
+    explain: "Homebrew 安装软件后遗留的压缩包缓存，不影响已装软件。"
+
+  - id: playwright-browsers
+    title: Playwright 浏览器内核缓存 (ms-playwright)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: high
+    action_mode: trash
+    default_action: keep
+    paths: ["~/Library/Caches/ms-playwright"]
+    explain: "自动化测试下载的 Chromium/WebKit 内核，单包较大，近期未做自动化测试再删。"
+
+  - id: cocoapods-cache
+    title: CocoaPods 下载缓存
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Caches/CocoaPods"]
+    explain: "iOS CocoaPods 依赖下载缓存，按需自动重建。"
+
+  - id: pyinstaller-cache
+    title: PyInstaller 打包缓存
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Application Support/pyinstaller"]
+    explain: "PyInstaller 打包留下的二进制缓存，安全可清。"

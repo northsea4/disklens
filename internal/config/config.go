@@ -1,0 +1,212 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	MatchExact  = "exact"
+	MatchGlob   = "glob"
+	MatchRuleID = "rule_id"
+)
+
+type IgnoreRule struct {
+	Match        string  `yaml:"match" json:"match"`
+	Type         string  `yaml:"type" json:"type"` // exact | glob | rule_id
+	Reason       string  `yaml:"reason,omitempty" json:"reason,omitempty"`
+	WarnAboveGB  float64 `yaml:"warn_above_gb,omitempty" json:"warn_above_gb,omitempty"`
+	WarnGrowthGB float64 `yaml:"warn_growth_gb,omitempty" json:"warn_growth_gb,omitempty"`
+	CreatedAt    string  `yaml:"created_at,omitempty" json:"created_at,omitempty"`
+}
+
+type Config struct {
+	Version      int          `yaml:"version" json:"version"`
+	BackupRoot   string       `yaml:"backup_root,omitempty" json:"backup_root,omitempty"`
+	MaxSnapshots int          `yaml:"max_snapshots,omitempty" json:"max_snapshots,omitempty"`
+	ProjectRoots []string     `yaml:"project_roots,omitempty" json:"project_roots,omitempty"`
+	Ignore       []IgnoreRule `yaml:"ignore,omitempty" json:"ignore,omitempty"`
+	ScanExclude  []string     `yaml:"scan_exclude,omitempty" json:"scan_exclude,omitempty"`
+}
+
+func DefaultConfigPath(home string) string {
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	return filepath.Join(home, ".config", "disklens", "config.yaml")
+}
+
+func DefaultDataDir(home string) string {
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	return filepath.Join(home, ".local", "share", "disklens")
+}
+
+func DefaultConfig() *Config {
+	return &Config{
+		Version:      1,
+		MaxSnapshots: 20,
+		ProjectRoots: []string{"~/dev", "~/Projects", "~/Code", "~/workspace"},
+		ScanExclude: []string{
+			"~/OrbStack",
+			"~/Library/CloudStorage",
+			"~/Library/Mobile Documents",
+		},
+	}
+}
+
+// Load reads config from path. If file does not exist, returns DefaultConfig().
+// If file exists but fails to parse, returns an explicit error (NEVER silently overwrites).
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DefaultConfig(), nil
+		}
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	cfg := DefaultConfig()
+	if err := yaml.Unmarshal(raw, cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s (fix manually before overwriting): %w", path, err)
+	}
+	if cfg.Version == 0 {
+		cfg.Version = 1
+	}
+	if cfg.MaxSnapshots <= 0 {
+		cfg.MaxSnapshots = 20
+	}
+	return cfg, nil
+}
+
+// Save writes config atomically to path.
+func Save(path string, cfg *Config) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	out, err := yaml.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// AddIgnore appends or updates an ignore rule cleanly.
+func (c *Config) AddIgnore(rule IgnoreRule) {
+	if rule.Type == "" {
+		if strings.ContainsAny(rule.Match, "*?[") {
+			rule.Type = MatchGlob
+		} else {
+			rule.Type = MatchExact
+		}
+	}
+	if rule.CreatedAt == "" {
+		rule.CreatedAt = time.Now().Format("2006-01-02")
+	}
+	for i := range c.Ignore {
+		if c.Ignore[i].Match == rule.Match && c.Ignore[i].Type == rule.Type {
+			c.Ignore[i] = rule
+			return
+		}
+	}
+	c.Ignore = append(c.Ignore, rule)
+}
+
+// RemoveIgnore removes matching ignore rules and returns true if any were removed.
+func (c *Config) RemoveIgnore(match string) bool {
+	kept := c.Ignore[:0]
+	removed := false
+	for _, r := range c.Ignore {
+		if r.Match == match {
+			removed = true
+			continue
+		}
+		kept = append(kept, r)
+	}
+	c.Ignore = kept
+	return removed
+}
+
+// MatchIgnore checks whether an item (path + ruleID) is ignored, and whether a bloat
+// watchdog threshold (warn_above_gb or warn_growth_gb) was triggered to wake it up.
+func (c *Config) MatchIgnore(home, itemPath, ruleID string, physBytes uint64, deltaBytes int64) (matched *IgnoreRule, wakeReason string) {
+	normItem := normalizePath(home, itemPath)
+	for i := range c.Ignore {
+		r := &c.Ignore[i]
+		hit := false
+		switch r.Type {
+		case MatchRuleID:
+			hit = ruleID != "" && r.Match == ruleID
+		case MatchGlob:
+			pat := normalizePath(home, r.Match)
+			hit = matchGlob(pat, normItem)
+		default: // exact
+			target := normalizePath(home, r.Match)
+			hit = normItem == target || strings.HasPrefix(normItem, target+"/")
+		}
+		if !hit {
+			continue
+		}
+		physGB := float64(physBytes) / (1024 * 1024 * 1024)
+		growthGB := float64(deltaBytes) / (1024 * 1024 * 1024)
+		var reasons []string
+		if r.WarnAboveGB > 0 && physGB >= r.WarnAboveGB {
+			reasons = append(reasons, fmt.Sprintf("体积已达 %.2f GiB（超过阈值 %.1f GiB）", physGB, r.WarnAboveGB))
+		}
+		if r.WarnGrowthGB > 0 && growthGB >= r.WarnGrowthGB {
+			reasons = append(reasons, fmt.Sprintf("较上次快照暴涨 +%.2f GiB（超过阈值 %.1f GiB）", growthGB, r.WarnGrowthGB))
+		}
+		return r, strings.Join(reasons, "；")
+	}
+	return nil, ""
+}
+
+func normalizePath(home, p string) string {
+	if p == "~" {
+		return filepath.Clean(home)
+	}
+	if strings.HasPrefix(p, "~/") {
+		return filepath.Clean(filepath.Join(home, p[2:]))
+	}
+	return filepath.Clean(p)
+}
+
+// matchGlob supports standard filepath.Match plus "**" recursive wildcards.
+func matchGlob(pattern, path string) bool {
+	if !strings.Contains(pattern, "**") {
+		ok, _ := filepath.Match(pattern, path)
+		return ok
+	}
+	parts := strings.Split(pattern, "**")
+	if len(parts) == 2 {
+		prefix := strings.TrimSuffix(parts[0], "/")
+		suffix := strings.TrimPrefix(parts[1], "/")
+		if prefix != "" && !strings.HasPrefix(path, prefix) {
+			return false
+		}
+		if suffix == "" {
+			return true
+		}
+		rest := strings.TrimPrefix(strings.TrimPrefix(path, prefix), "/")
+		segs := strings.Split(rest, "/")
+		for i := range segs {
+			cand := strings.Join(segs[i:], "/")
+			if ok, _ := filepath.Match(suffix, cand); ok {
+				return true
+			}
+		}
+		return false
+	}
+	ok, _ := filepath.Match(pattern, path)
+	return ok
+}

@@ -1,0 +1,226 @@
+rules:
+  - id: chrome-disk-cache
+    title: Chrome 磁盘缓存 (Caches/Google/Chrome)
+    category: 浏览器与AI工具缓存
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: keep
+    paths: ["~/Library/Caches/Google/Chrome"]
+    process_check: ["Google Chrome"]
+    explain: "Chrome 纯 HTTP 网页缓存，不含书签、密码或登录态；清理前建议关闭 Chrome。"
+
+  - id: chrome-sw-cache
+    title: Chrome 离线网页缓存 (Service Worker/CacheStorage)
+    category: 浏览器与AI工具缓存
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: keep
+    paths: ["~/Library/Application Support/Google/Chrome/*/Service Worker/CacheStorage"]
+    process_check: ["Google Chrome"]
+    explain: "网页 PWA 写入的离线资源缓存，不影响 Cookie、扩展或账号登录；清理前建议关闭 Chrome。"
+
+  - id: chrome-filesystem
+    title: Chrome 网页沙盒文件系统 (File System)
+    category: 浏览器与AI工具缓存
+    risk: review
+    re_download_cost: zero
+    action_mode: trash
+    default_action: keep
+    paths: ["~/Library/Application Support/Google/Chrome/*/File System"]
+    process_check: ["Google Chrome"]
+    explain: "通常是网盘下载器或在线编辑器写入的大体积沙盒临时文件，确认无未保存网页草稿后可清理。"
+
+  - id: jetbrains-plugin-zips
+    title: JetBrains 插件下载安装包残留 (plugins)
+    category: 包管理与构建缓存
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Caches/JetBrains/*/plugins"]
+    explain: "已装完插件后遗留的下载 .zip 安装包；清掉不会触发代码索引重建，也不影响任何已装插件。"
+
+  - id: jetbrains-indexes
+    title: JetBrains 代码索引与本地缓存
+    category: 包管理与构建缓存
+    risk: review
+    re_download_cost: zero
+    action_mode: trash
+    default_action: keep
+    paths: ["~/Library/Caches/JetBrains/*"]
+    preserve: ["plugins"]
+    process_check: ["WebStorm", "PhpStorm"]
+    explain: "IDE 代码索引、VFS 与本地补全模型。平时还在用对应 IDE 时建议保留，避免重建索引耗 CPU。"
+
+  - id: vscode-cacheddata
+    title: VS Code 字节码缓存 (CachedData)
+    category: 浏览器与AI工具缓存
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Application Support/Code/CachedData"]
+    process_check: ["Visual Studio Code"]
+    explain: "VS Code 历史版本遗留的 V8 编译缓存，安全可清。"
+
+  - id: xcode-deriveddata
+    title: Xcode DerivedData 编译产物
+    category: Android与模拟器
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Developer/Xcode/DerivedData"]
+    process_check: ["Xcode"]
+    explain: "Xcode 项目临时编译产物与索引，下次构建自动重新生成。"
+
+  - id: simctl-unavailable
+    title: 清理已失效的旧 iOS 模拟器 (simctl delete unavailable)
+    category: 命令专清 (CLI)
+    risk: safe
+    re_download_cost: zero
+    action_mode: cli_direct
+    default_action: keep
+    paths: ["~/Library/Developer/CoreSimulator/Devices"]
+    command: "xcrun simctl delete unavailable"
+    explain: "清除对应运行时已卸载的不可用旧模拟器。注意：官方命令直接释放，不进废纸篓。"
+
+  - id: sim-devices-copy
+    title: CoreSimulator 冗余副本 (Devices copy)
+    category: Android与模拟器
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: trash
+    paths: ["~/Library/Developer/CoreSimulator/Devices copy"]
+    explain: "手工复制遗留的模拟器副本目录，Xcode 不会使用。"
+
+  - id: docker-prune
+    title: 清理 Docker/OrbStack 无用构建缓存与已停止容器
+    category: 命令专清 (CLI)
+    risk: safe
+    re_download_cost: low
+    action_mode: cli_direct
+    default_action: keep
+    paths: ["~/Library/Group Containers/HUAQ24HBR6.dev.orbstack"]
+    command: "docker builder prune -af && docker container prune -f"
+    process_check: ["OrbStack", "Docker"]
+    explain: "通过 Docker 官方命令安全回收无用 Build Cache 与已停止容器，切勿直接删虚拟磁盘文件。注意：直接释放，不进废纸篓。"
+
+  - id: android-avd
+    title: Android 虚拟设备镜像 (~/.android/avd)
+    category: Android与模拟器
+    risk: review
+    re_download_cost: high
+    action_mode: backup_recommended
+    default_action: keep
+    paths: ["~/.android/avd"]
+    explain: "Android 模拟器虚拟磁盘与快照，占用大；近期不用可清理或冷备至外置盘。"
+
+  - id: android-sysimg
+    title: Android SDK 模拟器系统镜像 (system-images)
+    category: Android与模拟器
+    risk: review
+    re_download_cost: high
+    action_mode: trash
+    default_action: keep
+    paths: ["~/Library/Android/sdk/system-images"]
+    explain: "各 API 版本的 Android 模拟器镜像，单包 2~3 GiB 重下较慢，不做模拟器调试再清。"
+
+  - id: android-ndk
+    title: Android SDK NDK (ndk)
+    category: Android与模拟器
+    risk: review
+    re_download_cost: high
+    action_mode: trash
+    default_action: keep
+    paths: ["~/Library/Android/sdk/ndk"]
+    explain: "C/C++ NDK 工具链，常出现多版本并存；可仅留一个版本或按需清理。"
+
+  - id: electron-updaters
+    title: 应用自动更新安装包残留 (*-updater)
+    category: 浏览器与AI工具缓存
+    risk: safe
+    re_download_cost: zero
+    action_mode: trash
+    default_action: trash
+    paths:
+      - "~/Library/Caches/*-updater"
+      - "~/Library/Application Support/Caches"
+      - "~/Library/Application Support/*.updater"
+    explain: "各类 Electron/桌面软件自动更新下载后遗留的安装包缓存，更新完即无用。"
+
+  - id: codex-caches
+    title: Codex 运行时与临时缓存
+    category: 浏览器与AI工具缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: trash
+    paths:
+      - "~/.cache/codex-runtimes"
+      - "~/Library/Caches/Codex"
+      - "~/.codex/.tmp"
+    explain: "Codex 本地运行时、应用缓存与临时文件，不影响历史对话 sessions。"
+
+  - id: copilot-cache
+    title: GitHub Copilot 缓存 (~/.cache/github-copilot)
+    category: 浏览器与AI工具缓存
+    risk: safe
+    re_download_cost: low
+    action_mode: trash
+    default_action: trash
+    paths: ["~/.cache/github-copilot"]
+    explain: "Copilot CLI/插件缓存，可按需自动重建。"
+
+  - id: nvm-versions
+    title: NVM 多版本 Node (~/.nvm/versions/node)
+    category: 旧版应用与工具链
+    risk: review
+    re_download_cost: low
+    action_mode: trash
+    default_action: keep
+    paths: ["~/.nvm/versions/node"]
+    explain: "常积累多个老旧 Node 版本，建议只留 1~2 个主力 LTS，其余用 nvm uninstall 移除。"
+
+  - id: redline-orbstack
+    title: OrbStack 虚拟磁盘 (严禁直接删除)
+    category: 红线保护 (请在软件内管理)
+    risk: redline
+    re_download_cost: irreplaceable
+    action_mode: redline
+    default_action: keep
+    paths: ["~/Library/Group Containers/HUAQ24HBR6.dev.orbstack"]
+    explain: "运行中的 OrbStack 虚拟磁盘（稀疏文件），严禁直接删目录！请通过 Docker 命令或 OrbStack 界面回收。"
+
+  - id: redline-wechat
+    title: 微信聊天记录与附件 (请在微信内清理)
+    category: 红线保护 (请在软件内管理)
+    risk: redline
+    re_download_cost: irreplaceable
+    action_mode: redline
+    default_action: keep
+    paths: ["~/Library/Containers/com.tencent.xinWeChat"]
+    explain: "请在微信 → 设置 → 通用 → 存储空间管理中清理缓存与附件，避免破坏本地聊天库。"
+
+  - id: redline-qq
+    title: QQ 聊天记录与群文件 (请在 QQ 内清理)
+    category: 红线保护 (请在软件内管理)
+    risk: redline
+    re_download_cost: irreplaceable
+    action_mode: redline
+    default_action: keep
+    paths: ["~/Library/Containers/com.tencent.qq"]
+    explain: "请在 QQ 设置 → 存储空间管理中清理图片视频缓存，切勿直接删容器目录。"
+
+  - id: redline-chrome-profiles
+    title: Chrome 主用户配置目录 (书签/扩展/登录态)
+    category: 红线保护 (请在软件内管理)
+    risk: redline
+    re_download_cost: irreplaceable
+    action_mode: redline
+    default_action: keep
+    paths: ["~/Library/Application Support/Google/Chrome"]
+    explain: "包含所有 Profile 的书签、扩展与登录态，切勿整目录删除；仅可清理上方拆出的独立缓存项或在浏览器内删除无用 Profile。"
