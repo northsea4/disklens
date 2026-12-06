@@ -20,7 +20,7 @@ description: 当需要在 macOS 上使用 disklens 分析或释放磁盘空间�
 command -v disklens && disklens --version
 ```
 若未找到命令，暂停后续步骤并提示用户先任选其一安装：
-- **Homebrew（推荐）**：`brew install northsea4/tap/disklens`
+- **Homebrew（推荐）**：`brew install --cask northsea4/tap/disklens`
 - **本地源码安装**：在 `disklens` 仓库根目录运行 `make install`（或开发期 `make link`），自动安装到 `~/.local/bin/disklens`（需确保 `~/.local/bin` 已加入 `PATH`）。
 
 ## 标准 5 步协作流程

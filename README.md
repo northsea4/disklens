@@ -157,7 +157,7 @@ curl -fsSL https://raw.githubusercontent.com/northsea4/disklens/main/skills/disk
 
 ## 源码构建与开发
 
-依赖：Go 1.24+（需开启 CGO 与 Xcode Command Line Tools）、Node.js 20+、`pnpm` 10+。
+依赖：Go 1.26.1+（需开启 CGO 与 Xcode Command Line Tools）、Node.js 20+、`pnpm` 10+。
 
 ```bash
 git clone https://github.com/northsea4/disklens.git
