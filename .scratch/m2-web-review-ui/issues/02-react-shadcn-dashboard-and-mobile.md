@@ -1,6 +1,6 @@
 # 02: 搭建 React + Vite + Tailwind + shadcn/ui 多轮审核看板（含手机端适配）
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: 01
 
 ## 目标
@@ -20,3 +20,7 @@ Blocked by: 01
    - 决策分段按钮：`保留` / `冷备后清` / `进废纸篓`（**Direct CLI Purge** 项为 `保留` / `纳入直清命令` 并强制显示橙红色「不进废纸篓」提醒；**Redline** 项锁定保留）；
    - 一键快捷操作：「选中零/低重下成本安全项」「全部重置」「直接保存到电脑 (`POST /api/plan`)」「导出 JSON」。
 4. 移动端响应式适配（`<768px`）：切换为紧凑卡片排版、底部吸顶保存栏、大触控分段按钮。
+
+## Comments
+
+- 已在 `web/` 基于 React + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui 组件完成深色审核看板，支持 SSD 空间与预计释放拆解、外置卷余量与 exFAT `.tar` 实时校验、四态决策按钮、CLI 直清「不进废纸篓」橙红色警告、红线锁定与 `<768px` 移动端适配；已切换为 `pnpm` 构建，`make build` 成功产出单二进制。

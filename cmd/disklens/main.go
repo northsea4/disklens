@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
+	"syscall"
 	"time"
 
 	"github.com/northsea4/disklens/internal/config"
@@ -13,6 +16,7 @@ import (
 	"github.com/northsea4/disklens/internal/macos"
 	"github.com/northsea4/disklens/internal/rules"
 	"github.com/northsea4/disklens/internal/scanner"
+	"github.com/northsea4/disklens/internal/server"
 	"github.com/northsea4/disklens/internal/snapshot"
 	"github.com/spf13/cobra"
 )
@@ -39,6 +43,7 @@ func main() {
 		newDossierCmd(home),
 		newImportFindingsCmd(),
 		newIgnoreCmd(),
+		newServeCmd(home),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -365,4 +370,27 @@ func newIgnoreCmd() *cobra.Command {
 
 	ignoreCmd.AddCommand(addCmd, listCmd, rmCmd)
 	return ignoreCmd
+}
+
+func newServeCmd(home string) *cobra.Command {
+	var lan bool
+	var port int
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Start embedded Web review dashboard (read & plan only; zero delete endpoints)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return server.ListenAndServe(ctx, server.Options{
+				ConfigPath: flagConfig,
+				DataDir:    flagDataDir,
+				HomeDir:    home,
+				Port:       port,
+				LAN:        lan,
+			}, os.Stdout)
+		},
+	}
+	cmd.Flags().BoolVar(&lan, "lan", false, "Listen on 0.0.0.0 with one-time random token and terminal QR code")
+	cmd.Flags().IntVar(&port, "port", 8765, "HTTP port to listen on")
+	return cmd
 }

@@ -1,0 +1,900 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"mime"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/northsea4/disklens/internal/config"
+	"github.com/northsea4/disklens/internal/dossier"
+	"github.com/northsea4/disklens/internal/macos"
+	"github.com/northsea4/disklens/internal/plan"
+	"github.com/northsea4/disklens/internal/rules"
+	"github.com/northsea4/disklens/internal/scanner"
+	"github.com/northsea4/disklens/internal/snapshot"
+	qrcode "github.com/skip2/go-qrcode"
+)
+
+// all:dist ensures .gitkeep is included so fresh checkouts compile before `make build-web`.
+//
+//go:embed all:dist
+var embeddedDist embed.FS
+
+const (
+	maxPlanBodyBytes = 2 << 20 // 2 MiB
+	maxJSONBodyBytes = 256 << 10
+	sessionCookie    = "disklens_session"
+)
+
+// Options configures the review HTTP server.
+type Options struct {
+	ConfigPath string
+	DataDir    string
+	HomeDir    string
+	Port       int
+	LAN        bool
+	Token      string // Optional fixed token (used in tests; random 128-bit hex when empty & LAN=true)
+
+	// OverviewFn optionally overrides live macOS system context collection (used in tests).
+	OverviewFn func(home string, latest *snapshot.Snapshot) macos.SystemContext
+}
+
+type OverviewResponse struct {
+	Hostname        string            `json:"hostname"`
+	HomeDir         string            `json:"home_dir"`
+	RootDisk        macos.DiskUsage   `json:"root_disk"`
+	ExternalVolumes []macos.DiskUsage `json:"external_volumes"`
+	FDA             macos.FDAStatus   `json:"fda"`
+	APFSSnapshots   []string          `json:"apfs_snapshots"`
+	RunningApps     []string          `json:"running_apps"`
+	LatestSnapshot  *snapshot.Meta    `json:"latest_snapshot"`
+	Snapshots       []snapshot.Meta   `json:"snapshots"`
+	Config          OverviewConfig    `json:"config"`
+	LANMode         bool              `json:"lan_mode"`
+}
+
+type OverviewConfig struct {
+	BackupRoot   string   `json:"backup_root,omitempty"`
+	ProjectRoots []string `json:"project_roots,omitempty"`
+	MaxSnapshots int      `json:"max_snapshots"`
+}
+
+type ItemDTO struct {
+	rules.ReviewItem
+	ExistsOnDisk  bool   `json:"exists_on_disk"`
+	Handled       bool   `json:"handled"`
+	HandledAt     string `json:"handled_at,omitempty"`
+	HandledAction string `json:"handled_action,omitempty"`
+	ArchivePath   string `json:"archive_path,omitempty"`
+}
+
+type GrowthDirDTO struct {
+	Path       string `json:"path"`
+	PhysBytes  uint64 `json:"phys_bytes"`
+	DeltaBytes int64  `json:"delta_bytes"`
+	Files      uint64 `json:"files"`
+	MTime      string `json:"mtime"`
+	Depth      int    `json:"depth"`
+}
+
+type HistoryEntryDTO struct {
+	plan.HistoryEntry
+	ExistsOnDisk bool `json:"exists_on_disk"`
+}
+
+type ItemsStats struct {
+	PendingCount  int    `json:"pending_count"`
+	IgnoredCount  int    `json:"ignored_count"`
+	WatchdogCount int    `json:"watchdog_count"`
+	HandledCount  int    `json:"handled_count"`
+	SafeBytes     uint64 `json:"safe_bytes"`
+	ReviewBytes   uint64 `json:"review_bytes"`
+	IgnoredBytes  uint64 `json:"ignored_bytes"`
+}
+
+type ItemsResponse struct {
+	NeedsScan          bool              `json:"needs_scan"`
+	SnapshotID         string            `json:"snapshot_id,omitempty"`
+	PreviousSnapshotID string            `json:"previous_snapshot_id,omitempty"`
+	SnapshotCreatedAt  string            `json:"snapshot_created_at,omitempty"`
+	Items              []ItemDTO         `json:"items"`
+	GrowthDirs         []GrowthDirDTO    `json:"growth_dirs"`
+	History            []HistoryEntryDTO `json:"history"`
+	Stats              ItemsStats        `json:"stats"`
+}
+
+// GenerateToken returns a 128-bit cryptographically random hex string.
+func GenerateToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// DetectLANIP returns the best private IPv4 address for LAN mobile scanning.
+func DetectLANIP() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	var fallback string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			if ip4.IsPrivate() {
+				if strings.HasPrefix(iface.Name, "en") {
+					return ip4.String()
+				}
+				if fallback == "" {
+					fallback = ip4.String()
+				}
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "127.0.0.1"
+}
+
+// RenderQRCode renders a compact UTF-8 QR code for terminal display.
+func RenderQRCode(targetURL string) (string, error) {
+	q, err := qrcode.New(targetURL, qrcode.Medium)
+	if err != nil {
+		return "", err
+	}
+	return q.ToSmallString(false), nil
+}
+
+// NewHandler builds the read/review HTTP handler and returns (handler, activeToken, error).
+// Strictly obeys ADR-0002: exposes zero deletion/execution endpoints.
+func NewHandler(opts Options) (http.Handler, string, error) {
+	if opts.HomeDir == "" {
+		opts.HomeDir, _ = os.UserHomeDir()
+	}
+	if opts.ConfigPath == "" {
+		opts.ConfigPath = config.DefaultConfigPath(opts.HomeDir)
+	}
+	if opts.DataDir == "" {
+		opts.DataDir = config.DefaultDataDir(opts.HomeDir)
+	}
+	token := opts.Token
+	if opts.LAN && token == "" {
+		var err error
+		token, err = GenerateToken()
+		if err != nil {
+			return nil, "", fmt.Errorf("generate lan token: %w", err)
+		}
+	}
+
+	s := &server{
+		opts:  opts,
+		token: token,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/overview", s.handleOverview)
+	mux.HandleFunc("/api/items", s.handleItems)
+	mux.HandleFunc("/api/plan", s.handlePlan)
+	mux.HandleFunc("/api/ignore", s.handleIgnore)
+	mux.HandleFunc("/api/scan-exclude", s.handleScanExclude)
+	mux.HandleFunc("/", s.handleSPA)
+
+	return s.withAuth(mux), token, nil
+}
+
+// ListenAndServe starts the review server until ctx is cancelled.
+func ListenAndServe(ctx context.Context, opts Options, out io.Writer) error {
+	if opts.Port <= 0 {
+		opts.Port = 8765
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+	handler, token, err := NewHandler(opts)
+	if err != nil {
+		return err
+	}
+
+	bindHost := "127.0.0.1"
+	if opts.LAN {
+		bindHost = "0.0.0.0"
+	}
+	addr := fmt.Sprintf("%s:%d", bindHost, opts.Port)
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", addr, err)
+	}
+
+	localURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
+	if opts.LAN {
+		localURL += "/?token=" + token
+		lanIP := DetectLANIP()
+		lanURL := fmt.Sprintf("http://%s:%d/?token=%s", lanIP, opts.Port, token)
+		fmt.Fprintln(out, "disklens Review Dashboard (LAN Mode — Read & Plan Only, zero delete endpoints):")
+		fmt.Fprintf(out, "  Local : %s\n", localURL)
+		fmt.Fprintf(out, "  LAN   : %s\n", lanURL)
+		fmt.Fprintln(out, "  Scan QR on mobile (same Wi-Fi):")
+		if qrStr, err := RenderQRCode(lanURL); err == nil {
+			fmt.Fprintln(out, qrStr)
+		}
+	} else {
+		fmt.Fprintln(out, "disklens Review Dashboard (Localhost Only — Read & Plan Only, zero delete endpoints):")
+		fmt.Fprintf(out, "  URL : %s\n", localURL)
+	}
+	fmt.Fprintln(out, "Press Ctrl+C to stop.")
+
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutCtx)
+	case err := <-errCh:
+		return err
+	}
+}
+
+type server struct {
+	opts  Options
+	token string
+}
+
+func (s *server) withAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.opts.LAN {
+			next.ServeHTTP(w, r)
+			return
+		}
+		qTok := r.URL.Query().Get("token")
+		hTok := r.Header.Get("X-Disklens-Token")
+		if hTok == "" {
+			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+				hTok = strings.TrimPrefix(auth, "Bearer ")
+			}
+		}
+		cTok := ""
+		if c, err := r.Cookie(sessionCookie); err == nil {
+			cTok = c.Value
+		}
+
+		matched := false
+		matchedQuery := false
+		for _, cand := range []struct {
+			val   string
+			query bool
+		}{
+			{qTok, true},
+			{hTok, false},
+			{cTok, false},
+		} {
+			if cand.val != "" && subtle.ConstantTimeCompare([]byte(cand.val), []byte(s.token)) == 1 {
+				matched = true
+				matchedQuery = cand.query
+				break
+			}
+		}
+
+		if !matched {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized: missing or invalid LAN token")
+				return
+			}
+			http.Error(w, "401 Unauthorized: scan the terminal QR code or include ?token=... to open the review dashboard.", http.StatusUnauthorized)
+			return
+		}
+
+		if matchedQuery {
+			http.SetCookie(w, &http.Cookie{
+				Name:     sessionCookie,
+				Value:    s.token,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+			})
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *server) collectOverview(home string, latest *snapshot.Snapshot) macos.SystemContext {
+	if s.opts.OverviewFn != nil {
+		return s.opts.OverviewFn(home, latest)
+	}
+	rootDisk, err := macos.GetDiskUsage("/System/Volumes/Data")
+	if err != nil {
+		rootDisk, _ = macos.GetDiskUsage("/")
+	}
+	sys := macos.SystemContext{
+		HomeDir:         home,
+		RootDisk:        rootDisk,
+		ExternalVolumes: macos.ListExternalVolumes(),
+		RunningApps:     macos.DetectRunningApps(),
+	}
+	if latest != nil {
+		sys.Hostname = latest.System.Hostname
+		if latest.System.HomeDir != "" {
+			sys.HomeDir = latest.System.HomeDir
+		}
+		sys.FDA = latest.System.FDA
+		sys.APFSSnapshots = latest.System.APFSSnapshots
+	} else {
+		sys.Hostname, _ = os.Hostname()
+		sys.FDA = macos.CheckFDA(home)
+		sys.APFSSnapshots = macos.ListAPFSSnapshots()
+	}
+	return sys
+}
+
+func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	cfg, err := config.Load(s.opts.ConfigPath)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	latest, _, _, err := snapshot.LoadLatestTwo(s.opts.DataDir)
+	if err != nil && !errors.Is(err, snapshot.ErrNoSnapshots) {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	metas, err := snapshot.ListMetas(s.opts.DataDir)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	sys := s.collectOverview(s.opts.HomeDir, latest)
+	var latestMeta *snapshot.Meta
+	if len(metas) > 0 {
+		m := metas[0]
+		latestMeta = &m
+	}
+
+	writeJSON(w, http.StatusOK, OverviewResponse{
+		Hostname:        sys.Hostname,
+		HomeDir:         sys.HomeDir,
+		RootDisk:        sys.RootDisk,
+		ExternalVolumes: nonNilDisks(sys.ExternalVolumes),
+		FDA:             sys.FDA,
+		APFSSnapshots:   nonNilStrings(sys.APFSSnapshots),
+		RunningApps:     nonNilStrings(sys.RunningApps),
+		LatestSnapshot:  latestMeta,
+		Snapshots:       metas,
+		Config: OverviewConfig{
+			BackupRoot:   cfg.BackupRoot,
+			ProjectRoots: cfg.ProjectRoots,
+			MaxSnapshots: cfg.MaxSnapshots,
+		},
+		LANMode: s.opts.LAN,
+	})
+}
+
+func (s *server) handleItems(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	cfg, err := config.Load(s.opts.ConfigPath)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	latest, prev, _, err := snapshot.LoadLatestTwo(s.opts.DataDir)
+	if err != nil {
+		if errors.Is(err, snapshot.ErrNoSnapshots) {
+			hist, herr := plan.LoadHistory(s.opts.DataDir)
+			if herr != nil {
+				writeJSONError(w, http.StatusInternalServerError, herr.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, ItemsResponse{
+				NeedsScan:  true,
+				Items:      []ItemDTO{},
+				GrowthDirs: []GrowthDirDTO{},
+				History:    enrichHistory(s.opts.HomeDir, hist.Entries),
+			})
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	deltas := snapshot.ComputeDirDeltas(prev, latest)
+	userRulesDir := filepath.Join(filepath.Dir(s.opts.ConfigPath), "rules")
+	ruleList, err := rules.LoadAll(userRulesDir)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	rawItems, _ := rules.Evaluate(latest, deltas, cfg, ruleList)
+	cached, err := dossier.LoadFindings(s.opts.DataDir)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	merged := dossier.MergeFindings(rawItems, latest, deltas, cfg, cached)
+
+	hist, err := plan.LoadHistory(s.opts.DataDir)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	home := latest.System.HomeDir
+	if home == "" {
+		home = s.opts.HomeDir
+	}
+
+	latestHistByID := make(map[string]plan.HistoryEntry)
+	latestHistByPath := make(map[string]plan.HistoryEntry)
+	for _, h := range hist.Entries {
+		if h.Status != plan.HistoryCompleted {
+			continue
+		}
+		latestHistByID[h.ID] = h
+		if h.DisplayPath != "" {
+			latestHistByPath[h.DisplayPath] = h
+		}
+	}
+
+	itemDTOs := make([]ItemDTO, 0, len(merged))
+	var stats ItemsStats
+	for _, it := range merged {
+		exists := anyPathExists(home, it.DisplayPath, it.Paths)
+		dto := ItemDTO{
+			ReviewItem:   it,
+			ExistsOnDisk: exists,
+		}
+		if he, ok := findHistoryMatch(it, latestHistByID, latestHistByPath); ok {
+			isCommandHandled := he.Action == plan.ActionCommand && latest.CreatedAt != "" && he.ExecutedAt >= latest.CreatedAt
+			isPathHandled := he.Action != plan.ActionCommand && !exists
+			if isCommandHandled || isPathHandled {
+				dto.Handled = true
+				dto.HandledAt = he.ExecutedAt
+				dto.HandledAction = he.Action
+				dto.ArchivePath = he.ArchivePath
+			}
+		}
+
+		if dto.Handled {
+			stats.HandledCount++
+		} else if it.Ignored && it.WakeReason == "" {
+			stats.IgnoredCount++
+			stats.IgnoredBytes += it.PhysBytes
+		} else {
+			stats.PendingCount++
+			if it.WakeReason != "" {
+				stats.WatchdogCount++
+			}
+			switch it.Risk {
+			case "safe":
+				stats.SafeBytes += it.PhysBytes
+			case "review", "backup":
+				stats.ReviewBytes += it.PhysBytes
+			}
+		}
+		itemDTOs = append(itemDTOs, dto)
+	}
+
+	prevID := ""
+	if prev != nil {
+		prevID = prev.ID
+	}
+
+	writeJSON(w, http.StatusOK, ItemsResponse{
+		NeedsScan:          false,
+		SnapshotID:         latest.ID,
+		PreviousSnapshotID: prevID,
+		SnapshotCreatedAt:  latest.CreatedAt,
+		Items:              itemDTOs,
+		GrowthDirs:         buildGrowthDirs(home, latest.Scan.Dirs, deltas, 50),
+		History:            enrichHistory(home, hist.Entries),
+		Stats:              stats,
+	})
+}
+
+func (s *server) handlePlan(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		p, _, err := plan.LoadPlan(s.opts.DataDir)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, p)
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, maxPlanBodyBytes)
+		var p plan.Plan
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&p); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "plan payload exceeds 2 MiB limit")
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid plan json: %v", err))
+			return
+		}
+		if err := plan.SavePlan(s.opts.DataDir, &p); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, p)
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *server) handleIgnore(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg, err := config.Load(s.opts.ConfigPath)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ignore":       nonNilIgnores(cfg.Ignore),
+			"scan_exclude": nonNilStrings(cfg.ScanExclude),
+		})
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+		var rule config.IgnoreRule
+		if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		cfg, err := config.Load(s.opts.ConfigPath)
+		if err != nil {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if err := cfg.AddIgnore(rule); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := config.Save(s.opts.ConfigPath, cfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ignore": nonNilIgnores(cfg.Ignore),
+		})
+	case http.MethodDelete:
+		match := strings.TrimSpace(r.URL.Query().Get("match"))
+		if match == "" && r.Body != nil {
+			var body struct {
+				Match string `json:"match"`
+			}
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)).Decode(&body)
+			match = strings.TrimSpace(body.Match)
+		}
+		if match == "" {
+			writeJSONError(w, http.StatusBadRequest, "match parameter is required")
+			return
+		}
+		cfg, err := config.Load(s.opts.ConfigPath)
+		if err != nil {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if !cfg.RemoveIgnore(match) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("ignore rule %q not found", match))
+			return
+		}
+		if err := config.Save(s.opts.ConfigPath, cfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ignore": nonNilIgnores(cfg.Ignore),
+		})
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *server) handleScanExclude(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg, err := config.Load(s.opts.ConfigPath)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scan_exclude": nonNilStrings(cfg.ScanExclude),
+		})
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+		var body struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		cfg, err := config.Load(s.opts.ConfigPath)
+		if err != nil {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if err := cfg.AddScanExclude(body.Path); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := config.Save(s.opts.ConfigPath, cfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scan_exclude": nonNilStrings(cfg.ScanExclude),
+		})
+	case http.MethodDelete:
+		p := strings.TrimSpace(r.URL.Query().Get("path"))
+		if p == "" && r.Body != nil {
+			var body struct {
+				Path string `json:"path"`
+			}
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)).Decode(&body)
+			p = strings.TrimSpace(body.Path)
+		}
+		if p == "" {
+			writeJSONError(w, http.StatusBadRequest, "path parameter is required")
+			return
+		}
+		cfg, err := config.Load(s.opts.ConfigPath)
+		if err != nil {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if !cfg.RemoveScanExclude(p) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("scan_exclude %q not found", p))
+			return
+		}
+		if err := config.Save(s.opts.ConfigPath, cfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scan_exclude": nonNilStrings(cfg.ScanExclude),
+		})
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeJSONError(w, http.StatusNotFound, "api endpoint not found")
+		return
+	}
+	sub, err := fs.Sub(embeddedDist, "dist")
+	if err != nil {
+		http.Error(w, "embedded dist unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	reqPath := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
+	if reqPath == "" || reqPath == "." {
+		reqPath = "index.html"
+	}
+
+	if reqPath != ".gitkeep" {
+		if data, err := fs.ReadFile(sub, reqPath); err == nil {
+			serveStaticBytes(w, r, reqPath, data)
+			return
+		}
+	}
+
+	// Don't serve HTML fallback for missing asset requests
+	if strings.HasPrefix(reqPath, "assets/") {
+		http.NotFound(w, r)
+		return
+	}
+
+	// SPA fallback to index.html
+	data, err := fs.ReadFile(sub, "index.html")
+	if err != nil {
+		http.Error(w, "Web UI assets not built yet. Run `make build` first.", http.StatusServiceUnavailable)
+		return
+	}
+	serveStaticBytes(w, r, "index.html", data)
+}
+
+func serveStaticBytes(w http.ResponseWriter, r *http.Request, name string, data []byte) {
+	if ctype := mime.TypeByExtension(filepath.Ext(name)); ctype != "" {
+		w.Header().Set("Content-Type", ctype)
+	}
+	if name == "index.html" {
+		w.Header().Set("Cache-Control", "no-store")
+	} else if strings.HasPrefix(name, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+}
+
+func findHistoryMatch(it rules.ReviewItem, byID, byPath map[string]plan.HistoryEntry) (plan.HistoryEntry, bool) {
+	if he, ok := byID[it.ID]; ok {
+		return he, true
+	}
+	if he, ok := byPath[it.DisplayPath]; ok {
+		return he, true
+	}
+	for _, p := range it.Paths {
+		if he, ok := byPath[p]; ok {
+			return he, true
+		}
+	}
+	return plan.HistoryEntry{}, false
+}
+
+func anyPathExists(home, displayPath string, paths []string) bool {
+	cands := paths
+	if len(cands) == 0 && displayPath != "" && !strings.HasPrefix(displayPath, "[") {
+		cands = []string{displayPath}
+	}
+	for _, p := range cands {
+		abs := expandHome(home, p)
+		if _, err := os.Lstat(abs); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func enrichHistory(home string, entries []plan.HistoryEntry) []HistoryEntryDTO {
+	out := make([]HistoryEntryDTO, 0, len(entries))
+	// Return newest first for dashboard display
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		out = append(out, HistoryEntryDTO{
+			HistoryEntry: e,
+			ExistsOnDisk: anyPathExists(home, e.DisplayPath, e.Paths),
+		})
+	}
+	return out
+}
+
+func buildGrowthDirs(home string, dirs []scanner.DirEntry, deltas map[string]int64, limit int) []GrowthDirDTO {
+	skip := map[string]bool{
+		"/": true, "/Applications": true, "/Library": true, "/opt": true, "/private": true, "/private/var": true,
+		home: true,
+		filepath.Join(home, "Library"):                     true,
+		filepath.Join(home, "Library/Application Support"): true,
+		filepath.Join(home, "Library/Caches"):              true,
+		filepath.Join(home, "Library/Containers"):          true,
+		filepath.Join(home, "Library/Group Containers"):    true,
+	}
+	var out []GrowthDirDTO
+	for _, d := range dirs {
+		if skip[d.Path] {
+			continue
+		}
+		delta := deltas[d.Path]
+		if delta <= 0 {
+			continue
+		}
+		out = append(out, GrowthDirDTO{
+			Path:       contractHome(home, d.Path),
+			PhysBytes:  d.Phys,
+			DeltaBytes: delta,
+			Files:      d.Files,
+			MTime:      time.Unix(d.MTime, 0).Format("2006-01-02"),
+			Depth:      d.Depth,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DeltaBytes != out[j].DeltaBytes {
+			return out[i].DeltaBytes > out[j].DeltaBytes
+		}
+		return out[i].PhysBytes > out[j].PhysBytes
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	if out == nil {
+		out = []GrowthDirDTO{}
+	}
+	return out
+}
+
+func expandHome(home, p string) string {
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
+func contractHome(home, p string) string {
+	if p == home {
+		return "~"
+	}
+	if home != "" && strings.HasPrefix(p, home+"/") {
+		return "~" + p[len(home):]
+	}
+	return p
+}
+
+func nonNilDisks(in []macos.DiskUsage) []macos.DiskUsage {
+	if in == nil {
+		return []macos.DiskUsage{}
+	}
+	return in
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+func nonNilIgnores(in []config.IgnoreRule) []config.IgnoreRule {
+	if in == nil {
+		return []config.IgnoreRule{}
+	}
+	return in
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

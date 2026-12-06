@@ -3,6 +3,7 @@ package snapshot
 import (
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,9 @@ import (
 	"github.com/northsea4/disklens/internal/macos"
 	"github.com/northsea4/disklens/internal/scanner"
 )
+
+// ErrNoSnapshots is returned when no saved snapshots exist in dataDir yet.
+var ErrNoSnapshots = errors.New("no snapshots found")
 
 type Snapshot struct {
 	ID        string              `json:"id"`
@@ -139,7 +143,7 @@ func LoadLatestTwo(dataDir string) (*Snapshot, *Snapshot, []string, error) {
 		return nil, nil, nil, err
 	}
 	if len(files) == 0 {
-		return nil, nil, nil, fmt.Errorf("no snapshots found in %s (run `disklens scan` first)", Dir(dataDir))
+		return nil, nil, nil, fmt.Errorf("%w in %s (run `disklens scan` first)", ErrNoSnapshots, Dir(dataDir))
 	}
 	latest, err := Load(files[0])
 	if err != nil {

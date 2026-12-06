@@ -1,0 +1,53 @@
+import { CheckCircle2, AlertTriangle, X } from 'lucide-react'
+import { cn } from '@/lib/utils'
+
+export interface ToastMessage {
+  id: number
+  title: string
+  detail?: string
+  tone?: 'success' | 'error' | 'info'
+}
+
+export function ToastViewport({
+  toasts,
+  onDismiss,
+}: {
+  toasts: ToastMessage[]
+  onDismiss: (id: number) => void
+}) {
+  if (toasts.length === 0) return null
+  return (
+    <div className="fixed bottom-20 md:bottom-5 right-4 z-50 flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)]">
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          className={cn(
+            'flex items-start gap-2.5 rounded-xl border px-3.5 py-3 shadow-xl backdrop-blur-md text-xs',
+            t.tone === 'error'
+              ? 'border-rose-500/40 bg-rose-950/90 text-rose-100'
+              : t.tone === 'info'
+                ? 'border-sky-500/40 bg-zinc-900/95 text-zinc-100'
+                : 'border-emerald-500/40 bg-emerald-950/90 text-emerald-100',
+          )}
+        >
+          {t.tone === 'error' ? (
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+          ) : (
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400 mt-0.5" />
+          )}
+          <div className="flex-1 min-w-0">
+            <div className="font-semibold">{t.title}</div>
+            {t.detail && <div className="mt-0.5 text-[11px] opacity-85 break-words">{t.detail}</div>}
+          </div>
+          <button
+            type="button"
+            onClick={() => onDismiss(t.id)}
+            className="text-zinc-400 hover:text-white cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ))}
+    </div>
+  )
+}

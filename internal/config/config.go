@@ -145,6 +145,36 @@ func (c *Config) RemoveIgnore(match string) bool {
 	return removed
 }
 
+// AddScanExclude appends a scan-exclude path if not already present.
+func (c *Config) AddScanExclude(p string) error {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return fmt.Errorf("scan_exclude path must not be empty")
+	}
+	for _, existing := range c.ScanExclude {
+		if existing == p {
+			return nil
+		}
+	}
+	c.ScanExclude = append(c.ScanExclude, p)
+	return nil
+}
+
+// RemoveScanExclude removes a scan-exclude path and returns true if found.
+func (c *Config) RemoveScanExclude(p string) bool {
+	kept := c.ScanExclude[:0]
+	removed := false
+	for _, existing := range c.ScanExclude {
+		if existing == p {
+			removed = true
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	c.ScanExclude = kept
+	return removed
+}
+
 // MatchIgnore checks whether an item (path + ruleID) is ignored, and whether a bloat
 // watchdog threshold (warn_above_gb or warn_growth_gb) was triggered to wake it up.
 func (c *Config) MatchIgnore(home, itemPath, ruleID string, physBytes uint64, deltaBytes int64) (matched *IgnoreRule, wakeReason string) {
