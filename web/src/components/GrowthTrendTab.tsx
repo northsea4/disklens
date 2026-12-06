@@ -5,15 +5,18 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ReviewItemCard } from '@/components/ReviewItemCard'
 import { formatBytes, formatDateTime, formatDelta } from '@/lib/utils'
-import type { ActionType, GrowthDir, ReviewItem, SnapshotMeta } from '@/types/api'
+import type { ActionType, GrowthDir, IgnoreRule, ReviewItem, SnapshotMeta } from '@/types/api'
 
 interface GrowthTrendTabProps {
   snapshots: SnapshotMeta[]
   items: ReviewItem[]
   growthDirs: GrowthDir[]
   decisions: Record<string, ActionType>
+  ignoreRuleMap?: Map<string, IgnoreRule>
+  busy?: boolean
   onDecisionChange: (id: string, action: ActionType) => void
-  onOpenIgnore: (item: { title: string; path: string; ruleId?: string }) => void
+  onOpenIgnore: (item: { title: string; path: string; ruleId?: string; existingRule?: IgnoreRule }) => void
+  onRemoveIgnore?: (rule: string) => void
 }
 
 export function GrowthTrendTab({
@@ -21,8 +24,11 @@ export function GrowthTrendTab({
   items,
   growthDirs,
   decisions,
+  ignoreRuleMap,
+  busy = false,
   onDecisionChange,
   onOpenIgnore,
+  onRemoveIgnore,
 }: GrowthTrendTabProps) {
   const [mode, setMode] = useState<'items' | 'dirs'>('items')
 
@@ -143,10 +149,17 @@ export function GrowthTrendTab({
                 key={item.id}
                 item={item}
                 decision={decisions[item.id] ?? 'keep'}
+                busy={busy}
                 onDecisionChange={onDecisionChange}
                 onOpenIgnore={(it) =>
-                  onOpenIgnore({ title: it.title, path: it.paths?.[0] || it.path, ruleId: it.rule_id })
+                  onOpenIgnore({
+                    title: it.title,
+                    path: it.paths?.[0] || it.path,
+                    ruleId: it.rule_id,
+                    existingRule: it.ignore_rule ? ignoreRuleMap?.get(it.ignore_rule) : undefined,
+                  })
                 }
+                onRemoveIgnore={onRemoveIgnore}
               />
             ))
           )}
@@ -180,6 +193,7 @@ export function GrowthTrendTab({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      disabled={busy}
                       onClick={() => onOpenIgnore({ title: d.path, path: d.path })}
                     >
                       <EyeOff className="h-3.5 w-3.5" />

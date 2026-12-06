@@ -160,6 +160,11 @@ export function OverviewKpis({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="__none__">暂不选择外置卷</SelectItem>
+              {backupRoot && !selectedVol && (
+                <SelectItem value={backupRoot}>
+                  {backupRoot} (当前未挂载)
+                </SelectItem>
+              )}
               {volumes.map((v) => (
                 <SelectItem key={v.path} value={v.path}>
                   {v.path} ({v.fs_type} · 可用 {formatBytes(v.free_bytes)})

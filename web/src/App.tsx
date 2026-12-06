@@ -42,11 +42,19 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     },
   })
   const text = await res.text()
-  const parsed = text ? JSON.parse(text) : {}
-  if (!res.ok) {
-    throw new Error(parsed.error || `请求失败 (${res.status})`)
+  let parsed: Record<string, unknown> | null = null
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>
+    } catch {
+      parsed = null
+    }
   }
-  return parsed as T
+  if (!res.ok) {
+    const errMsg = typeof parsed?.error === 'string' && parsed.error ? parsed.error : text.trim()
+    throw new Error(errMsg || `请求失败 (${res.status})`)
+  }
+  return (parsed ?? {}) as T
 }
 
 export default function App() {
@@ -55,13 +63,16 @@ export default function App() {
   const [ignoreRules, setIgnoreRules] = useState<IgnoreRule[]>([])
   const [scanExcludes, setScanExcludes] = useState<string[]>([])
   const [decisions, setDecisions] = useState<Record<string, ActionType>>({})
+  const [savedDecisions, setSavedDecisions] = useState<Record<string, ActionType>>({})
   const [backupRoot, setBackupRoot] = useState('')
+  const [savedBackupRoot, setSavedBackupRoot] = useState('')
   const [search, setSearch] = useState('')
   const [riskFilter, setRiskFilter] = useState<'all' | 'safe' | 'review' | 'backup' | 'redline'>('all')
   const [activeTab, setActiveTab] = useState('pending')
   const [ignoreTarget, setIgnoreTarget] = useState<IgnoreTarget | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [configMutating, setConfigMutating] = useState(false)
   const [lastSavedAt, setLastSavedAt] = useState('')
   const [toasts, setToasts] = useState<ToastMessage[]>([])
 
@@ -101,18 +112,49 @@ export default function App() {
         }
       }
       setDecisions(nextDecisions)
+      setSavedDecisions(nextDecisions)
 
+      let nextBackupRoot = ''
       if (planResp.backup_root) {
-        setBackupRoot(planResp.backup_root)
+        nextBackupRoot = planResp.backup_root
       } else if (ov.config.backup_root) {
-        setBackupRoot(ov.config.backup_root)
-      } else if ((ov.external_volumes ?? []).length > 0) {
-        setBackupRoot((prev) => prev || ov.external_volumes[0].path)
+        nextBackupRoot = ov.config.backup_root
+      } else if (!planResp.updated_at && (ov.external_volumes ?? []).length > 0) {
+        nextBackupRoot = ov.external_volumes[0].path
       }
+      setBackupRoot(nextBackupRoot)
+      setSavedBackupRoot(nextBackupRoot)
     } catch (err) {
       pushToast('加载失败', err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setLoading(false)
+    }
+  }, [pushToast])
+
+  const refreshMetaPreservingDraft = useCallback(async () => {
+    try {
+      const [ov, itResp, ignResp] = await Promise.all([
+        apiFetch<OverviewResponse>('/api/overview'),
+        apiFetch<ItemsResponse>('/api/items'),
+        apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[] }>('/api/ignore'),
+      ])
+      setOverview(ov)
+      setItemsData(itResp)
+      setIgnoreRules(ignResp.ignore ?? [])
+      setScanExcludes(ignResp.scan_exclude ?? [])
+      setDecisions((prev) => {
+        const next: Record<string, ActionType> = {}
+        for (const item of itResp.items ?? []) {
+          if (item.risk === 'redline' || item.action_mode === 'redline') {
+            next[item.id] = 'keep'
+          } else {
+            next[item.id] = prev[item.id] ?? 'keep'
+          }
+        }
+        return next
+      })
+    } catch (err) {
+      pushToast('刷新状态失败', err instanceof Error ? err.message : String(err), 'error')
     }
   }, [pushToast])
 
@@ -127,6 +169,35 @@ export default function App() {
   }, [loadAll])
 
   const allItems = itemsData?.items ?? []
+
+  const ignoreRuleMap = useMemo(() => {
+    const m = new Map<string, IgnoreRule>()
+    for (const r of ignoreRules) {
+      m.set(r.match, r)
+    }
+    return m
+  }, [ignoreRules])
+
+  const isDirty = useMemo(() => {
+    if (backupRoot !== savedBackupRoot) return true
+    for (const it of allItems) {
+      if (it.handled) continue
+      const cur = decisions[it.id] ?? 'keep'
+      const saved = savedDecisions[it.id] ?? 'keep'
+      if (cur !== saved) return true
+    }
+    return false
+  }, [allItems, backupRoot, decisions, savedBackupRoot, savedDecisions])
+
+  useEffect(() => {
+    if (!isDirty) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [isDirty])
 
   // Partition into Pending (including woken-up ignored items sorted to top) and Ignored (all ignored items, sorted by phys_bytes)
   const { pendingItems, ignoredItems } = useMemo(() => {
@@ -225,22 +296,27 @@ export default function App() {
   }
 
   const handleSelectSafeLowCost = () => {
-    let picked = 0
-    setDecisions((prev) => {
-      const next = { ...prev }
-      for (const it of pendingItems) {
-        if (
-          it.risk === 'safe' &&
-          (it.re_download_cost === 'zero' || it.re_download_cost === 'low') &&
-          it.action_mode === 'trash'
-        ) {
-          next[it.id] = 'trash'
-          picked++
-        }
+    const targetIds: string[] = []
+    for (const it of pendingItems) {
+      if (
+        !it.ignored &&
+        it.risk === 'safe' &&
+        (it.re_download_cost === 'zero' || it.re_download_cost === 'low') &&
+        it.action_mode === 'trash'
+      ) {
+        targetIds.push(it.id)
       }
-      return next
-    })
-    pushToast('已选中安全可重建项', `共勾选 ${picked} 项零/低重下成本安全清理项`, 'info')
+    }
+    if (targetIds.length > 0) {
+      setDecisions((prev) => {
+        const next = { ...prev }
+        for (const id of targetIds) {
+          next[id] = 'trash'
+        }
+        return next
+      })
+    }
+    pushToast('已选中安全可重建项', `共勾选 ${targetIds.length} 项零/低重下成本安全清理项`, 'info')
   }
 
   const handleResetAll = () => {
@@ -261,10 +337,27 @@ export default function App() {
         body: JSON.stringify(payload),
       })
       setLastSavedAt(saved.updated_at)
-      pushToast(
-        '清理计划已保存至电脑',
-        `共 ${saved.items.length} 项待执行。请在本机终端运行 disklens apply 预览或 --apply 执行。`,
-      )
+      const nextSavedMap: Record<string, ActionType> = {}
+      for (const it of allItems) {
+        nextSavedMap[it.id] = decisions[it.id] ?? 'keep'
+      }
+      setSavedDecisions(nextSavedMap)
+      setSavedBackupRoot(backupRoot)
+
+      const selectedVol = (overview?.external_volumes ?? []).find((v) => v.path === backupRoot)
+      const twoGiB = 2 * 1024 ** 3
+      if (backupBytes > 0 && (!selectedVol || backupBytes + twoGiB > selectedVol.free_bytes)) {
+        pushToast(
+          '清理计划已保存（外置盘需注意）',
+          `共 ${saved.items.length} 项待执行，但冷备外置盘未就绪或余量不足 +2 GiB，执行时请挂载目标盘或使用 --backup-root。`,
+          'warning',
+        )
+      } else {
+        pushToast(
+          '清理计划已保存至电脑',
+          `共 ${saved.items.length} 项待执行。请在本机终端运行 disklens apply 预览或 --apply 执行。`,
+        )
+      }
     } catch (err) {
       pushToast('保存计划失败', err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -290,44 +383,65 @@ export default function App() {
     warn_above_gb: number
     warn_growth_gb: number
   }) => {
-    await apiFetch('/api/ignore', {
-      method: 'POST',
-      body: JSON.stringify(rule),
-    })
-    pushToast('已保存 Review Ignore 规则', rule.match)
-    await loadAll()
+    setConfigMutating(true)
+    try {
+      await apiFetch('/api/ignore', {
+        method: 'POST',
+        body: JSON.stringify(rule),
+      })
+      pushToast('已保存 Review Ignore 规则', rule.match)
+      await refreshMetaPreservingDraft()
+    } catch (err) {
+      pushToast('保存忽略规则失败', err instanceof Error ? err.message : String(err), 'error')
+      throw err
+    } finally {
+      setConfigMutating(false)
+    }
   }
 
   const handleRemoveIgnore = async (match: string) => {
+    if (configMutating) return
+    setConfigMutating(true)
     try {
       await apiFetch(`/api/ignore?match=${encodeURIComponent(match)}`, { method: 'DELETE' })
       pushToast('已取消忽略', match)
-      await loadAll()
+      await refreshMetaPreservingDraft()
     } catch (err) {
       pushToast('取消忽略失败', err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setConfigMutating(false)
     }
   }
 
   const handleAddScanExclude = async (path: string) => {
+    if (configMutating) return
+    setConfigMutating(true)
     try {
       await apiFetch('/api/scan-exclude', {
         method: 'POST',
         body: JSON.stringify({ path }),
       })
       pushToast('已添加扫描跳过路径', path)
-      await loadAll()
+      await refreshMetaPreservingDraft()
     } catch (err) {
       pushToast('添加失败', err instanceof Error ? err.message : String(err), 'error')
+      throw err
+    } finally {
+      setConfigMutating(false)
     }
   }
 
   const handleRemoveScanExclude = async (path: string) => {
+    if (configMutating) return
+    setConfigMutating(true)
     try {
       await apiFetch(`/api/scan-exclude?path=${encodeURIComponent(path)}`, { method: 'DELETE' })
       pushToast('已移除扫描跳过路径', path)
-      await loadAll()
+      await refreshMetaPreservingDraft()
     } catch (err) {
       pushToast('移除失败', err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setConfigMutating(false)
     }
   }
 
@@ -363,11 +477,22 @@ export default function App() {
 
           <div className="flex items-center gap-2">
             {overview && !overview.fda.granted && (
-              <Badge variant="warning" className="hidden md:inline-flex">
-                FDA 权限未完整授予
+              <Badge variant="warning">
+                FDA 未完整授予
               </Badge>
             )}
-            <Button type="button" size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                if (isDirty && !window.confirm('当前有未保存的清理决策，刷新将重新读取电脑上已保存的计划并丢弃未保存修改，确定刷新吗？')) {
+                  return
+                }
+                void loadAll()
+              }}
+              disabled={loading || saving}
+            >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span>刷新状态</span>
             </Button>
@@ -414,10 +539,11 @@ export default function App() {
           </div>
 
           <div className="hidden md:flex items-center gap-2">
+            {isDirty && <Badge variant="warning">有未保存修改</Badge>}
             <span className="text-xs text-zinc-400 tabular-nums">
               已选 {selectedCount} 项 ({formatBytes(trashBytes + backupBytes + commandBytes)})
             </span>
-            <Button type="button" onClick={() => void handleSavePlan()} disabled={saving}>
+            <Button type="button" onClick={() => void handleSavePlan()} disabled={saving || loading}>
               <Save className="h-4 w-4" />
               <span>{saving ? '保存中...' : '直接保存到电脑'}</span>
             </Button>
@@ -501,14 +627,17 @@ export default function App() {
                     key={item.id}
                     item={item}
                     decision={decisions[item.id] ?? 'keep'}
+                    busy={configMutating}
                     onDecisionChange={handleDecisionChange}
                     onOpenIgnore={(it) =>
                       setIgnoreTarget({
                         title: it.title,
                         path: it.paths?.[0] || it.path,
                         ruleId: it.rule_id,
+                        existingRule: it.ignore_rule ? ignoreRuleMap.get(it.ignore_rule) : undefined,
                       })
                     }
+                    onRemoveIgnore={handleRemoveIgnore}
                   />
                 ))}
               </div>
@@ -521,8 +650,11 @@ export default function App() {
               items={allItems}
               growthDirs={itemsData?.growth_dirs ?? []}
               decisions={decisions}
+              ignoreRuleMap={ignoreRuleMap}
+              busy={configMutating}
               onDecisionChange={handleDecisionChange}
               onOpenIgnore={(t) => setIgnoreTarget(t)}
+              onRemoveIgnore={handleRemoveIgnore}
             />
           </TabsContent>
 
@@ -532,6 +664,7 @@ export default function App() {
               ignoreRules={ignoreRules}
               scanExcludes={scanExcludes}
               decisions={decisions}
+              busy={configMutating}
               onDecisionChange={handleDecisionChange}
               onOpenIgnore={(t) => setIgnoreTarget(t)}
               onRemoveIgnore={handleRemoveIgnore}
@@ -560,12 +693,15 @@ export default function App() {
       {/* Mobile Sticky Bottom Save Bar (<768px) */}
       <div className="fixed bottom-0 inset-x-0 z-30 md:hidden border-t border-zinc-800 bg-zinc-950/95 backdrop-blur-md px-3 py-2.5 flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-[11px] text-zinc-400">已选 {selectedCount} 项预计释放</div>
+          <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+            <span>已选 {selectedCount} 项预计释放</span>
+            {isDirty && <Badge variant="warning" className="px-1.5 py-0 text-[10px]">未保存</Badge>}
+          </div>
           <div className="text-sm font-bold text-emerald-400 tabular-nums">
             {formatBytes(trashBytes + backupBytes + commandBytes)}
           </div>
         </div>
-        <Button type="button" size="lg" onClick={() => void handleSavePlan()} disabled={saving} className="shrink-0">
+        <Button type="button" size="lg" onClick={() => void handleSavePlan()} disabled={saving || loading} className="shrink-0">
           <Save className="h-4 w-4" />
           <span>{saving ? '保存中...' : '保存计划到电脑'}</span>
         </Button>

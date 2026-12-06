@@ -14,6 +14,7 @@ interface IgnoredTabProps {
   ignoreRules: IgnoreRule[]
   scanExcludes: string[]
   decisions: Record<string, ActionType>
+  busy?: boolean
   onDecisionChange: (id: string, action: ActionType) => void
   onOpenIgnore: (item: {
     title: string
@@ -31,6 +32,7 @@ export function IgnoredTab({
   ignoreRules,
   scanExcludes,
   decisions,
+  busy = false,
   onDecisionChange,
   onOpenIgnore,
   onRemoveIgnore,
@@ -55,9 +57,13 @@ export function IgnoredTab({
 
   const handleAddExclude = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!newExclude.trim()) return
-    await onAddScanExclude(newExclude.trim())
-    setNewExclude('')
+    if (!newExclude.trim() || busy) return
+    try {
+      await onAddScanExclude(newExclude.trim())
+      setNewExclude('')
+    } catch {
+      // Preserve input when request fails
+    }
   }
 
   return (
@@ -94,6 +100,7 @@ export function IgnoredTab({
               key={item.id}
               item={item}
               decision={decisions[item.id] ?? 'keep'}
+              busy={busy}
               onDecisionChange={onDecisionChange}
               onOpenIgnore={(it) =>
                 onOpenIgnore({
@@ -145,10 +152,12 @@ export function IgnoredTab({
                       type="button"
                       size="sm"
                       variant="outline"
+                      disabled={busy}
                       onClick={() =>
                         onOpenIgnore({
                           title: r.match,
                           path: r.match,
+                          ruleId: r.type === 'rule_id' ? r.match : undefined,
                           existingRule: r,
                         })
                       }
@@ -159,6 +168,7 @@ export function IgnoredTab({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      disabled={busy}
                       onClick={() => onRemoveIgnore(r.match)}
                       className="text-rose-300 hover:text-rose-200"
                     >
@@ -192,7 +202,7 @@ export function IgnoredTab({
               placeholder="输入跳过路径，例如 ~/Library/CloudStorage"
               className="font-mono text-xs"
             />
-            <Button type="submit" size="sm" variant="secondary" disabled={!newExclude.trim()}>
+            <Button type="submit" size="sm" variant="secondary" disabled={busy || !newExclude.trim()}>
               <Plus className="h-3.5 w-3.5" />
               <span>添加</span>
             </Button>
@@ -206,8 +216,9 @@ export function IgnoredTab({
                 <span>{p}</span>
                 <button
                   type="button"
+                  disabled={busy}
                   onClick={() => onRemoveScanExclude(p)}
-                  className="text-zinc-500 hover:text-rose-300 cursor-pointer"
+                  className="text-zinc-500 hover:text-rose-300 cursor-pointer disabled:opacity-40"
                   title="移除扫描跳过"
                 >
                   ×

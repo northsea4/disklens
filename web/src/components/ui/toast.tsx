@@ -5,7 +5,7 @@ export interface ToastMessage {
   id: number
   title: string
   detail?: string
-  tone?: 'success' | 'error' | 'info'
+  tone?: 'success' | 'error' | 'warning' | 'info'
 }
 
 export function ToastViewport({
@@ -25,13 +25,17 @@ export function ToastViewport({
             'flex items-start gap-2.5 rounded-xl border px-3.5 py-3 shadow-xl backdrop-blur-md text-xs',
             t.tone === 'error'
               ? 'border-rose-500/40 bg-rose-950/90 text-rose-100'
-              : t.tone === 'info'
-                ? 'border-sky-500/40 bg-zinc-900/95 text-zinc-100'
-                : 'border-emerald-500/40 bg-emerald-950/90 text-emerald-100',
+              : t.tone === 'warning'
+                ? 'border-amber-500/40 bg-amber-950/90 text-amber-100'
+                : t.tone === 'info'
+                  ? 'border-sky-500/40 bg-zinc-900/95 text-zinc-100'
+                  : 'border-emerald-500/40 bg-emerald-950/90 text-emerald-100',
           )}
         >
           {t.tone === 'error' ? (
             <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+          ) : t.tone === 'warning' ? (
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
           ) : (
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400 mt-0.5" />
           )}

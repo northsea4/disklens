@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Dialog,
   DialogContent,
@@ -37,6 +37,8 @@ export function IgnoreDialog({ target, onClose, onSave }: IgnoreDialogProps) {
   const [warnAbove, setWarnAbove] = useState('')
   const [warnGrowth, setWarnGrowth] = useState('')
   const [saving, setSaving] = useState(false)
+  const targetRef = useRef<IgnoreTarget | null>(target)
+  targetRef.current = target
 
   useEffect(() => {
     if (!target) return
@@ -72,7 +74,8 @@ export function IgnoreDialog({ target, onClose, onSave }: IgnoreDialogProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!match.trim()) return
+    if (!match.trim() || saving) return
+    const submittedTarget = target
     setSaving(true)
     try {
       await onSave({
@@ -82,14 +85,18 @@ export function IgnoreDialog({ target, onClose, onSave }: IgnoreDialogProps) {
         warn_above_gb: Number(warnAbove) || 0,
         warn_growth_gb: Number(warnGrowth) || 0,
       })
-      onClose()
+      if (targetRef.current === submittedTarget) {
+        onClose()
+      }
+    } catch {
+      // Error toast is already surfaced by App.tsx; keep dialog open for user correction
     } finally {
       setSaving(false)
     }
   }
 
   return (
-    <Dialog open={target != null} onOpenChange={(open) => !open && onClose()}>
+    <Dialog open={target != null} onOpenChange={(open) => !open && !saving && onClose()}>
       <DialogContent>
         <form onSubmit={handleSubmit} className="space-y-3">
           <DialogHeader>
@@ -176,7 +183,7 @@ export function IgnoreDialog({ target, onClose, onSave }: IgnoreDialogProps) {
           </div>
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
               取消
             </Button>
             <Button type="submit" disabled={saving || !match.trim()}>

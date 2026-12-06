@@ -8,6 +8,7 @@ import type { ActionType, ReviewItem } from '@/types/api'
 interface ReviewItemCardProps {
   item: ReviewItem
   decision: ActionType
+  busy?: boolean
   onDecisionChange: (id: string, action: ActionType) => void
   onOpenIgnore: (item: ReviewItem) => void
   onRemoveIgnore?: (rule: string) => void
@@ -37,6 +38,7 @@ const riskBadge: Record<ReviewItem['risk'], { label: string; variant: 'safe' | '
 export function ReviewItemCard({
   item,
   decision,
+  busy = false,
   onDecisionChange,
   onOpenIgnore,
   onRemoveIgnore,
@@ -220,6 +222,7 @@ export function ReviewItemCard({
                   type="button"
                   size="sm"
                   variant="outline"
+                  disabled={busy}
                   onClick={() => onOpenIgnore(item)}
                 >
                   调整阈值
@@ -228,6 +231,7 @@ export function ReviewItemCard({
                   type="button"
                   size="sm"
                   variant="warning"
+                  disabled={busy}
                   onClick={() => onRemoveIgnore(item.ignore_rule!)}
                 >
                   取消忽略
@@ -239,6 +243,7 @@ export function ReviewItemCard({
                   type="button"
                   size="sm"
                   variant="ghost"
+                  disabled={busy}
                   onClick={() => onOpenIgnore(item)}
                   className="text-zinc-400 hover:text-zinc-100"
                 >

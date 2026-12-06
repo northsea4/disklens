@@ -43,7 +43,7 @@ export function HandledTab({ history }: { history: HistoryEntry[] }) {
                     {entry.action === 'command' && <Terminal className="h-3 w-3 text-amber-400" />}
                     <span>{actionText[entry.action] || entry.action}</span>
                   </Badge>
-                  {entry.action !== 'command' && (
+                  {entry.status === 'completed' && entry.action !== 'command' && (
                     <Badge variant={entry.exists_on_disk ? 'warning' : 'default'}>
                       {entry.exists_on_disk ? '磁盘上已重新出现' : '已从本机移除'}
                     </Badge>
@@ -52,7 +52,7 @@ export function HandledTab({ history }: { history: HistoryEntry[] }) {
                 <div className="font-mono text-xs text-zinc-400 break-all">{entry.path}</div>
               </div>
               <div className="flex sm:flex-col items-baseline sm:items-end justify-between shrink-0 gap-1">
-                <div className="text-base font-bold tabular-nums text-emerald-300">
+                <div className={entry.status === 'completed' ? 'text-base font-bold tabular-nums text-emerald-300' : 'text-base font-bold tabular-nums text-rose-300'}>
                   {formatBytes(entry.phys_bytes)}
                 </div>
                 <div className="text-[11px] text-zinc-400">{formatDateTime(entry.executed_at)}</div>
