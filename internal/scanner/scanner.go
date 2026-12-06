@@ -186,7 +186,7 @@ func ScanMacOS(opts SystemScanOptions) (*ScanResult, error) {
 		{"/opt", "/opt", allExcludes},
 		{"/private/var", "/private/var", allExcludes},
 		{"/Users/Shared", "/Users/Shared", allExcludes},
-		{"~ (excluding Library)", home, append(append([]string{}, allExcludes...), filepath.Join(home, "Library"))},
+		{"~（不含 Library）", home, append(append([]string{}, allExcludes...), filepath.Join(home, "Library"))},
 		{"~/Library", filepath.Join(home, "Library"), allExcludes},
 	}
 
@@ -235,13 +235,13 @@ func scanTargetList(targets []scanTarget, opts SystemScanOptions, scanFn func(st
 			if !errors.Is(err, os.ErrNotExist) {
 				merged.Errors++
 				if opts.OnProgress != nil {
-					opts.OnProgress(fmt.Sprintf("Warning: cannot access %s: %v", tg.path, err))
+					opts.OnProgress(fmt.Sprintf("警告：无法访问 %s：%v", tg.path, err))
 				}
 			}
 			continue
 		}
 		if opts.OnProgress != nil {
-			opts.OnProgress(fmt.Sprintf("Scanning %s ...", tg.label))
+			opts.OnProgress(fmt.Sprintf("正在扫描 %s ...", tg.label))
 		}
 		part, err := scanFn(tg.path, Options{
 			MinDirBytes:  opts.MinDirBytes,
@@ -253,7 +253,7 @@ func scanTargetList(targets []scanTarget, opts SystemScanOptions, scanFn func(st
 			if !errors.Is(err, os.ErrNotExist) {
 				merged.Errors++
 				if opts.OnProgress != nil {
-					opts.OnProgress(fmt.Sprintf("Warning: failed to scan %s: %v", tg.path, err))
+					opts.OnProgress(fmt.Sprintf("警告：扫描 %s 失败：%v", tg.path, err))
 				}
 			}
 			continue

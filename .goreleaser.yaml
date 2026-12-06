@@ -55,7 +55,7 @@ changelog:
 homebrew_casks:
   - name: disklens
     homepage: https://github.com/northsea4/disklens
-    description: Agent-native, human-reviewed macOS disk analyzer & safe cleanup engine
+    description: 面向 macOS 的深度磁盘透视与人机共审安全清理工具
     binaries:
       - disklens
     directory: Casks

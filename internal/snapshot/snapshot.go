@@ -16,7 +16,7 @@ import (
 )
 
 // ErrNoSnapshots is returned when no saved snapshots exist in dataDir yet.
-var ErrNoSnapshots = errors.New("no snapshots found")
+var ErrNoSnapshots = errors.New("未找到历史快照")
 
 type Snapshot struct {
 	ID        string              `json:"id"`
@@ -151,7 +151,7 @@ func LoadLatestTwo(dataDir string) (*Snapshot, *Snapshot, []string, error) {
 		return nil, nil, nil, err
 	}
 	if len(files) == 0 {
-		return nil, nil, nil, fmt.Errorf("%w in %s (run `disklens scan` first)", ErrNoSnapshots, Dir(dataDir))
+		return nil, nil, nil, fmt.Errorf("%w（目录 %s 为空，请先运行 `disklens scan`）", ErrNoSnapshots, Dir(dataDir))
 	}
 	latest, err := Load(files[0])
 	if err != nil {

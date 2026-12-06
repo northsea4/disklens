@@ -108,7 +108,7 @@ func TestScanTargetListReportsNonNotExistErrors(t *testing.T) {
 	}
 	var warnCount int
 	for _, m := range progress {
-		if strings.HasPrefix(m, "Warning:") {
+		if strings.HasPrefix(m, "警告：") {
 			warnCount++
 		}
 	}

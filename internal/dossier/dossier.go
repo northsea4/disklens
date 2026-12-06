@@ -89,7 +89,7 @@ func SaveFindings(dataDir string, findings []Finding) error {
 	}
 	existing, err := LoadFindings(dataDir)
 	if err != nil {
-		return fmt.Errorf("load existing findings (refusing to overwrite): %w", err)
+		return fmt.Errorf("加载现有取证结论失败（拒绝覆盖）: %w", err)
 	}
 	now := time.Now().Format(time.RFC3339)
 	for _, f := range findings {

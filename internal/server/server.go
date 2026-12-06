@@ -239,7 +239,7 @@ func ListenAndServe(ctx context.Context, opts Options, out io.Writer) error {
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", addr, err)
+		return fmt.Errorf("监听端口 %s 失败: %w", addr, err)
 	}
 
 	localURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
@@ -247,18 +247,18 @@ func ListenAndServe(ctx context.Context, opts Options, out io.Writer) error {
 		localURL += "/?token=" + token
 		lanIP := DetectLANIP()
 		lanURL := fmt.Sprintf("http://%s:%d/?token=%s", lanIP, opts.Port, token)
-		fmt.Fprintln(out, "disklens Review Dashboard (LAN Mode — Read & Plan Only, zero delete endpoints):")
-		fmt.Fprintf(out, "  Local : %s\n", localURL)
-		fmt.Fprintf(out, "  LAN   : %s\n", lanURL)
-		fmt.Fprintln(out, "  Scan QR on mobile (same Wi-Fi):")
+		fmt.Fprintln(out, "disklens 审核看板（局域网模式 — 仅限只读审核与保存计划，无任何删除接口）：")
+		fmt.Fprintf(out, "  本机访问：%s\n", localURL)
+		fmt.Fprintf(out, "  局域网  ：%s\n", lanURL)
+		fmt.Fprintln(out, "  同一 Wi-Fi 下可用手机扫描下方二维码：")
 		if qrStr, err := RenderQRCode(lanURL); err == nil {
 			fmt.Fprintln(out, qrStr)
 		}
 	} else {
-		fmt.Fprintln(out, "disklens Review Dashboard (Localhost Only — Read & Plan Only, zero delete endpoints):")
-		fmt.Fprintf(out, "  URL : %s\n", localURL)
+		fmt.Fprintln(out, "disklens 审核看板（仅限本机访问 — 仅限只读审核与保存计划，无任何删除接口）：")
+		fmt.Fprintf(out, "  访问地址：%s\n", localURL)
 	}
-	fmt.Fprintln(out, "Press Ctrl+C to stop.")
+	fmt.Fprintln(out, "按 Ctrl+C 停止服务。")
 
 	srv := &http.Server{
 		Handler:           handler,
@@ -305,13 +305,13 @@ func (s *server) withCSRFCheck(next http.Handler) http.Handler {
 		switch r.Method {
 		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-				writeJSONError(w, http.StatusForbidden, "forbidden: cross-site request rejected")
+				writeJSONError(w, http.StatusForbidden, "已拒绝跨站请求")
 				return
 			}
 			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 				u, err := url.Parse(origin)
 				if err != nil || !sameOriginHost(u.Host, r.Host, !s.opts.LAN) {
-					writeJSONError(w, http.StatusForbidden, "forbidden: origin mismatch")
+					writeJSONError(w, http.StatusForbidden, "请求来源（Origin）不匹配，已拒绝")
 					return
 				}
 			}
@@ -383,10 +383,10 @@ func (s *server) withAuth(next http.Handler) http.Handler {
 
 		if !matched {
 			if strings.HasPrefix(r.URL.Path, "/api/") {
-				writeJSONError(w, http.StatusUnauthorized, "unauthorized: missing or invalid LAN token")
+				writeJSONError(w, http.StatusUnauthorized, "未授权：缺少或无效的局域网访问令牌")
 				return
 			}
-			http.Error(w, "401 Unauthorized: scan the terminal QR code or include ?token=... to open the review dashboard.", http.StatusUnauthorized)
+			http.Error(w, "401 未授权：请扫描终端二维码或在链接中附带 ?token=... 打开审核看板。", http.StatusUnauthorized)
 			return
 		}
 
@@ -434,7 +434,7 @@ func (s *server) collectOverview(home string, latest *snapshot.Snapshot) macos.S
 
 func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
 		return
 	}
 	cfg, err := config.Load(s.opts.ConfigPath)
@@ -481,7 +481,7 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleItems(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
 		return
 	}
 	cfg, err := config.Load(s.opts.ConfigPath)
@@ -611,7 +611,7 @@ func (s *server) handlePlan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, p)
 	case http.MethodPost:
 		var p plan.Plan
-		if !decodeJSONBody(w, r, maxPlanBodyBytes, "plan payload exceeds 2 MiB limit", &p) {
+		if !decodeJSONBody(w, r, maxPlanBodyBytes, "清理计划体积超过 2 MiB 上限", &p) {
 			return
 		}
 		if err := s.validatePlanBoundaries(&p); err != nil {
@@ -621,7 +621,7 @@ func (s *server) handlePlan(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if _, exists, err := plan.LoadPlan(s.opts.DataDir); exists && err != nil {
-			writeJSONError(w, http.StatusConflict, fmt.Sprintf("existing plan.json is corrupted (refusing to overwrite): %v", err))
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("现有 plan.json 已损坏（拒绝覆盖，请先修复）: %v", err))
 			return
 		}
 		if err := plan.SavePlan(s.opts.DataDir, &p); err != nil {
@@ -630,7 +630,7 @@ func (s *server) handlePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, p)
 	default:
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
 	}
 }
 
@@ -649,13 +649,13 @@ func (s *server) validatePlanBoundaries(p *plan.Plan) error {
 		}
 		if it.Action == plan.ActionCommand {
 			if !executor.IsCommandAllowed(it.Command) {
-				return fmt.Errorf("command %q for %q is not in the hardcoded whitelist", it.Command, it.ID)
+				return fmt.Errorf("条目 %q 的命令 %q 不在硬编码白名单内", it.ID, it.Command)
 			}
 			continue
 		}
 		for _, rawP := range plan.ConcretePaths(it) {
 			if err := executor.CheckRedline(s.opts.HomeDir, rawP); err != nil {
-				return fmt.Errorf("item %q violates %w", it.ID, err)
+				return fmt.Errorf("条目 %q 触发红线拦截：%w", it.ID, err)
 			}
 		}
 	}
@@ -676,7 +676,7 @@ func (s *server) handleIgnore(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodPost:
 		var rule config.IgnoreRule
-		if !decodeJSONBody(w, r, maxJSONBodyBytes, "request body too large", &rule) {
+		if !decodeJSONBody(w, r, maxJSONBodyBytes, "请求体过大", &rule) {
 			return
 		}
 		s.mu.Lock()
@@ -703,13 +703,13 @@ func (s *server) handleIgnore(w http.ResponseWriter, r *http.Request) {
 			var body struct {
 				Match string `json:"match"`
 			}
-			if !decodeJSONBody(w, r, maxJSONBodyBytes, "request body too large", &body) {
+			if !decodeJSONBody(w, r, maxJSONBodyBytes, "请求体过大", &body) {
 				return
 			}
 			match = strings.TrimSpace(body.Match)
 		}
 		if match == "" {
-			writeJSONError(w, http.StatusBadRequest, "match parameter is required")
+			writeJSONError(w, http.StatusBadRequest, "缺少必填参数 match")
 			return
 		}
 		s.mu.Lock()
@@ -720,7 +720,7 @@ func (s *server) handleIgnore(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !cfg.RemoveIgnore(match) {
-			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("ignore rule %q not found", match))
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("未找到忽略规则 %q", match))
 			return
 		}
 		if err := config.Save(s.opts.ConfigPath, cfg); err != nil {
@@ -731,7 +731,7 @@ func (s *server) handleIgnore(w http.ResponseWriter, r *http.Request) {
 			"ignore": nonNilIgnores(cfg.Ignore),
 		})
 	default:
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
 	}
 }
 
@@ -750,7 +750,7 @@ func (s *server) handleScanExclude(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Path string `json:"path"`
 		}
-		if !decodeJSONBody(w, r, maxJSONBodyBytes, "request body too large", &body) {
+		if !decodeJSONBody(w, r, maxJSONBodyBytes, "请求体过大", &body) {
 			return
 		}
 		s.mu.Lock()
@@ -777,13 +777,13 @@ func (s *server) handleScanExclude(w http.ResponseWriter, r *http.Request) {
 			var body struct {
 				Path string `json:"path"`
 			}
-			if !decodeJSONBody(w, r, maxJSONBodyBytes, "request body too large", &body) {
+			if !decodeJSONBody(w, r, maxJSONBodyBytes, "请求体过大", &body) {
 				return
 			}
 			p = strings.TrimSpace(body.Path)
 		}
 		if p == "" {
-			writeJSONError(w, http.StatusBadRequest, "path parameter is required")
+			writeJSONError(w, http.StatusBadRequest, "缺少必填参数 path")
 			return
 		}
 		s.mu.Lock()
@@ -794,7 +794,7 @@ func (s *server) handleScanExclude(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !cfg.RemoveScanExclude(p) {
-			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("scan_exclude %q not found", p))
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("未找到扫描跳过路径 %q", p))
 			return
 		}
 		if err := config.Save(s.opts.ConfigPath, cfg); err != nil {
@@ -805,18 +805,18 @@ func (s *server) handleScanExclude(w http.ResponseWriter, r *http.Request) {
 			"scan_exclude": nonNilStrings(cfg.ScanExclude),
 		})
 	default:
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
 	}
 }
 
 func (s *server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
-		writeJSONError(w, http.StatusNotFound, "api endpoint not found")
+		writeJSONError(w, http.StatusNotFound, "接口不存在")
 		return
 	}
 	sub, err := fs.Sub(embeddedDist, "dist")
 	if err != nil {
-		http.Error(w, "embedded dist unavailable", http.StatusInternalServerError)
+		http.Error(w, "内置前端资源不可用", http.StatusInternalServerError)
 		return
 	}
 
@@ -841,7 +841,7 @@ func (s *server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	// SPA fallback to index.html
 	data, err := fs.ReadFile(sub, "index.html")
 	if err != nil {
-		http.Error(w, "Web UI assets not built yet. Run `make build` first.", http.StatusServiceUnavailable)
+		http.Error(w, "Web 看板静态资源尚未构建，请先运行 `make build`。", http.StatusServiceUnavailable)
 		return
 	}
 	serveStaticBytes(w, r, "index.html", data)
@@ -1006,7 +1006,7 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, tooL
 			writeJSONError(w, http.StatusRequestEntityTooLarge, tooLargeMsg)
 			return false
 		}
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("无效的 JSON 请求体: %v", err))
 		return false
 	}
 	return true

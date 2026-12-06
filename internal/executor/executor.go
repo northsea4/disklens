@@ -111,11 +111,11 @@ func IsCommandAllowed(cmd string) bool {
 func CheckRedline(home, rawPath string) error {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
-		return fmt.Errorf("redline: empty path rejected")
+		return fmt.Errorf("红线拦截：拒绝空路径")
 	}
 	abs := expandHome(home, trimmed)
 	if !filepath.IsAbs(abs) {
-		return fmt.Errorf("redline: non-absolute path %q rejected", rawPath)
+		return fmt.Errorf("红线拦截：拒绝非绝对路径 %q", rawPath)
 	}
 	abs = filepath.Clean(abs)
 
@@ -130,13 +130,13 @@ func CheckRedline(home, rawPath string) error {
 	if resolvedLeafDir, err := resolvePathResolvingLinks(filepath.Dir(abs), 0); err == nil {
 		resolved := filepath.Clean(filepath.Join(resolvedLeafDir, filepath.Base(abs)))
 		if err := matchRedlinePath(home, resolved); err != nil {
-			return fmt.Errorf("%w (via symlink ancestor %s)", err, resolved)
+			return fmt.Errorf("%w（经符号链接父目录 %s 解析）", err, resolved)
 		}
 	}
 	if fi, err := os.Lstat(abs); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		if target, err := resolvePathResolvingLinks(abs, 0); err == nil {
 			if err := matchRedlinePath(home, filepath.Clean(target)); err != nil {
-				return fmt.Errorf("%w (symlink target %s)", err, target)
+				return fmt.Errorf("%w（符号链接指向 %s）", err, target)
 			}
 		}
 	}
@@ -146,7 +146,7 @@ func CheckRedline(home, rawPath string) error {
 func resolvePathResolvingLinks(p string, depth int) (string, error) {
 	p = filepath.Clean(p)
 	if depth > 16 {
-		return "", fmt.Errorf("too many levels of symbolic links: %s", p)
+		return "", fmt.Errorf("符号链接嵌套层级过深：%s", p)
 	}
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		return filepath.Clean(resolved), nil
@@ -179,15 +179,15 @@ func resolvePathResolvingLinks(p string, depth int) (string, error) {
 func CheckBackupRoot(home, rawRoot string, p *plan.Plan) (string, error) {
 	trimmed := strings.TrimSpace(rawRoot)
 	if trimmed == "" {
-		return "", fmt.Errorf("backup_root must not be empty")
+		return "", fmt.Errorf("冷备目标目录（backup_root）不能为空")
 	}
 	absRoot := expandHome(home, trimmed)
 	if !filepath.IsAbs(absRoot) {
-		return "", fmt.Errorf("backup_root %q must be an absolute path", rawRoot)
+		return "", fmt.Errorf("冷备目标目录 %q 必须为绝对路径", rawRoot)
 	}
 	absRoot = filepath.Clean(absRoot)
 	if err := CheckRedline(home, absRoot); err != nil {
-		return "", fmt.Errorf("backup_root violates %w", err)
+		return "", fmt.Errorf("冷备目标目录违反红线规则：%w", err)
 	}
 	resolvedRoot := absRoot
 	if r, err := resolvePathResolvingLinks(absRoot, 0); err == nil {
@@ -209,7 +209,7 @@ func CheckBackupRoot(home, rawRoot string, p *plan.Plan) (string, error) {
 				}
 				if hasPathPrefixFold(resolvedRoot, resolvedSrc) || hasPathPrefixFold(resolvedSrc, resolvedRoot) ||
 					hasPathPrefixFold(absRoot, srcAbs) || hasPathPrefixFold(srcAbs, absRoot) {
-					return "", fmt.Errorf("backup_root %q overlaps with cleanup source path %q (%s)", absRoot, rawP, it.ID)
+					return "", fmt.Errorf("冷备目标目录 %q 与待清理源路径 %q（%s）重叠", absRoot, rawP, it.ID)
 				}
 			}
 		}
@@ -220,7 +220,7 @@ func CheckBackupRoot(home, rawRoot string, p *plan.Plan) (string, error) {
 func matchRedlinePath(home, cleanAbs string) error {
 	cleanHome := filepath.Clean(home)
 	if cleanHome == "" || cleanHome == "/" {
-		return fmt.Errorf("redline: invalid home directory %q", home)
+		return fmt.Errorf("红线拦截：无效的用户主目录 %q", home)
 	}
 	homeVariants := []string{cleanHome}
 	if rh, err := filepath.EvalSymlinks(cleanHome); err == nil {
@@ -254,7 +254,7 @@ func matchRedlinePath(home, cleanAbs string) error {
 	for _, rl := range subtreeRedlines {
 		rl = filepath.Clean(rl)
 		if hasPathPrefixFold(cleanAbs, rl) {
-			return fmt.Errorf("redline protected subtree: %s", rl)
+			return fmt.Errorf("受保护的红线目录树：%s", rl)
 		}
 	}
 
@@ -285,7 +285,7 @@ func matchRedlinePath(home, cleanAbs string) error {
 	}
 	for _, rl := range exactRedlines {
 		if equalPathFold(cleanAbs, rl) {
-			return fmt.Errorf("redline protected root: %s", rl)
+			return fmt.Errorf("受保护的红线根目录：%s", rl)
 		}
 	}
 	return nil
@@ -330,10 +330,10 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 	}
 	if opts.DataDir != "" {
 		if _, err := plan.LoadHistory(opts.DataDir); err != nil {
-			return nil, fmt.Errorf("history.json corrupted (refusing to run until fixed): %w", err)
+			return nil, fmt.Errorf("history.json 已损坏（修复前拒绝执行）: %w", err)
 		}
 		if _, exists, err := plan.LoadPlan(opts.DataDir); exists && err != nil && (opts.PlanPath == "" || opts.PlanPath == plan.PlanPath(opts.DataDir)) {
-			return nil, fmt.Errorf("plan.json corrupted: %w", err)
+			return nil, fmt.Errorf("plan.json 已损坏: %w", err)
 		}
 	}
 
@@ -356,13 +356,13 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 				rep.Issues = append(rep.Issues, ValidationIssue{
 					ItemID:  it.ID,
 					Level:   "error",
-					Message: fmt.Sprintf("command %q is NOT in the hardcoded whitelist", it.Command),
+					Message: fmt.Sprintf("命令 %q 不在硬编码白名单内", it.Command),
 				})
 			} else {
 				rep.Issues = append(rep.Issues, ValidationIssue{
 					ItemID:  it.ID,
 					Level:   "warning",
-					Message: fmt.Sprintf("[不进废纸篓] Direct CLI Purge: %s", it.Command),
+					Message: fmt.Sprintf("[不进废纸篓] 官方 CLI 直清：%s", it.Command),
 				})
 			}
 			continue
@@ -385,7 +385,7 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 				rep.Issues = append(rep.Issues, ValidationIssue{
 					ItemID:  it.ID,
 					Level:   "warning",
-					Message: fmt.Sprintf("path not found on disk (will skip if missing): %s", rawP),
+					Message: fmt.Sprintf("磁盘上未找到路径（执行时若仍不存在将自动跳过）：%s", rawP),
 				})
 			}
 		}
@@ -397,7 +397,7 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 				rep.Issues = append(rep.Issues, ValidationIssue{
 					ItemID:  it.ID,
 					Level:   "error",
-					Message: "total cold backup size overflows uint64",
+					Message: "冷备归档总大小超出 uint64 上限",
 				})
 			} else {
 				totalBackupBytes += it.PhysBytes
@@ -411,7 +411,7 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 				rep.Issues = append(rep.Issues, ValidationIssue{
 					ItemID:  it.ID,
 					Level:   "warning",
-					Message: fmt.Sprintf("active process detected (%s): close app before cleaning", appLower),
+					Message: fmt.Sprintf("检测到相关进程正在运行（%s）：建议先关闭应用再清理", appLower),
 				})
 			}
 		}
@@ -423,7 +423,7 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 			rep.HasErrors = true
 			rep.Issues = append(rep.Issues, ValidationIssue{
 				Level:   "error",
-				Message: "cold backup items selected, but no external backup_root is configured (pass --backup-root or select an external volume)",
+				Message: "已勾选冷备归档项，但未配置外置冷备目录（请通过 --backup-root 指定或在看板中选择外置卷）",
 			})
 		} else if bRoot, berr := CheckBackupRoot(opts.HomeDir, rawRoot, p); berr != nil {
 			rep.HasErrors = true
@@ -437,7 +437,7 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 				rep.HasErrors = true
 				rep.Issues = append(rep.Issues, ValidationIssue{
 					Level:   "error",
-					Message: fmt.Sprintf("backup_root %q is not an accessible directory", bRoot),
+					Message: fmt.Sprintf("冷备目标目录 %q 不存在或不可访问", bRoot),
 				})
 			} else if !opts.SkipBackupSpaceReserve {
 				du, err := opts.DiskUsageFn(bRoot)
@@ -445,14 +445,15 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 					rep.HasErrors = true
 					rep.Issues = append(rep.Issues, ValidationIssue{
 						Level:   "error",
-						Message: fmt.Sprintf("statfs backup_root %q failed: %v", bRoot, err),
+						Message: fmt.Sprintf("读取冷备目标卷 %q 容量信息失败：%v", bRoot, err),
 					})
 				} else if du.FreeBytes < opts.BackupReserveBytes || totalBackupBytes > du.FreeBytes-opts.BackupReserveBytes {
+					const gibFloat = 1024.0 * 1024.0 * 1024.0
 					rep.HasErrors = true
 					rep.Issues = append(rep.Issues, ValidationIssue{
 						Level: "error",
-						Message: fmt.Sprintf("insufficient free space on %s: need %d + %d reserve bytes, only %d bytes free",
-							bRoot, totalBackupBytes, opts.BackupReserveBytes, du.FreeBytes),
+						Message: fmt.Sprintf("外置卷 %s 可用空间不足：需 %.2f GiB + %.2f GiB 预留空间，当前仅剩 %.2f GiB",
+							bRoot, float64(totalBackupBytes)/gibFloat, float64(opts.BackupReserveBytes)/gibFloat, float64(du.FreeBytes)/gibFloat),
 					})
 				} else if isFATOrExFAT(du.FSType) {
 					verifyCmd := "tar -tf"
@@ -461,7 +462,7 @@ func Validate(p *plan.Plan, opts Options) (*Report, error) {
 					}
 					rep.Issues = append(rep.Issues, ValidationIssue{
 						Level:   "warning",
-						Message: fmt.Sprintf("backup_root %s uses %s: forcing BSD tar archive + %s + SHA-256 + restore.sh", bRoot, du.FSType, verifyCmd),
+						Message: fmt.Sprintf("冷备目录 %s 所在卷文件系统为 %s：将自动采用 BSD tar 无损归档 + %s 校验 + SHA-256 + restore.sh", bRoot, du.FSType, verifyCmd),
 					})
 				}
 			}
@@ -483,7 +484,7 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 		return rep, nil
 	}
 	if rep.HasErrors {
-		return rep, fmt.Errorf("plan validation failed; resolve errors before applying")
+		return rep, fmt.Errorf("清理计划校验未通过，请先解决错误再执行")
 	}
 
 	var sessionDir string
@@ -513,7 +514,7 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 			}
 		}
 		if dir == "" {
-			return "", fmt.Errorf("create backup session dir under %s: %w", bRoot, mkdirErr)
+			return "", fmt.Errorf("在 %s 下创建冷备会话目录失败: %w", bRoot, mkdirErr)
 		}
 		sessionDir = dir
 		rep.BackupSession = sessionDir
@@ -531,7 +532,7 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 			return nil
 		}
 		if err := plan.AppendHistory(opts.DataDir, []plan.HistoryEntry{entry}); err != nil {
-			return fmt.Errorf("append history.json: %w", err)
+			return fmt.Errorf("追加写入 history.json 失败: %w", err)
 		}
 		if !rep.CompletedIDs[entry.ID] {
 			return nil
@@ -545,7 +546,7 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 		}
 		p.Items = remaining
 		if err := savePlanAtPath(opts, p); err != nil {
-			return fmt.Errorf("update plan.json: %w", err)
+			return fmt.Errorf("更新 plan.json 失败: %w", err)
 		}
 		return nil
 	}
@@ -559,7 +560,7 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 			rep.Issues = append(rep.Issues, ValidationIssue{
 				ItemID:  it.ID,
 				Level:   "error",
-				Message: fmt.Sprintf("execution cancelled before item %s: %v", it.ID, err),
+				Message: fmt.Sprintf("执行在条目 %s 之前已取消：%v", it.ID, err),
 			})
 			break
 		}
@@ -571,7 +572,7 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 				rep.Issues = append(rep.Issues, ValidationIssue{
 					ItemID:  it.ID,
 					Level:   "warning",
-					Message: fmt.Sprintf("skipped cold backup for missing path(s): %s", it.DisplayPath),
+					Message: fmt.Sprintf("路径已不存在，跳过冷备归档：%s", it.DisplayPath),
 				})
 				continue
 			}
@@ -623,7 +624,7 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 				rep.Issues = append(rep.Issues, ValidationIssue{
 					ItemID:  it.ID,
 					Level:   "warning",
-					Message: fmt.Sprintf("skipped trash for missing path(s): %s", it.DisplayPath),
+					Message: fmt.Sprintf("路径已不存在，跳过移入废纸篓：%s", it.DisplayPath),
 				})
 				continue
 			}
@@ -652,11 +653,11 @@ func Run(ctx context.Context, p *plan.Plan, opts Options) (*Report, error) {
 				ExecutedAt:  nowStr,
 				Status:      plan.HistoryCompleted,
 			}
-			fmt.Fprintf(opts.Out, "\n[!] Direct CLI Purge (不经过系统废纸篓，无法从废纸篓放回):\n    $ %s\n", it.Command)
+			fmt.Fprintf(opts.Out, "\n[!] 官方 CLI 直清（不经过系统废纸篓，无法从废纸篓放回）：\n    $ %s\n", it.Command)
 			steps, ok := whitelistedCommands[strings.TrimSpace(it.Command)]
 			if !ok {
 				entry.Status = plan.HistoryFailed
-				entry.Error = fmt.Sprintf("command %q rejected by whitelist", it.Command)
+				entry.Error = fmt.Sprintf("命令 %q 未通过白名单校验，已拒绝执行", it.Command)
 				rep.HasErrors = true
 				rep.Issues = append(rep.Issues, ValidationIssue{ItemID: it.ID, Level: "error", Message: entry.Error})
 				rep.HistoryEntries = append(rep.HistoryEntries, entry)
@@ -780,21 +781,21 @@ func executeBackupThenTrash(ctx context.Context, it plan.PlanEntry, opts Options
 	createArgs := append([]string{"tar", createFlag, archivePath, "-C", parentDir, "--"}, relNames...)
 	if outStr, err := opts.CommandRunnerFn(ctx, createArgs); err != nil {
 		_ = os.Remove(archivePath)
-		entry.Error = fmt.Sprintf("tar create failed: %v (%s)", err, strings.TrimSpace(outStr))
+		entry.Error = fmt.Sprintf("创建 tar 归档失败：%v（%s）", err, strings.TrimSpace(outStr))
 		return entry, false, errors.New(entry.Error)
 	}
 
 	verifyArgs := []string{"tar", verifyFlag, archivePath}
 	if outStr, err := opts.CommandRunnerFn(ctx, verifyArgs); err != nil {
 		_ = os.Remove(archivePath)
-		entry.Error = fmt.Sprintf("tar verify failed: %v (%s)", err, strings.TrimSpace(outStr))
+		entry.Error = fmt.Sprintf("校验 tar 归档完整性失败：%v（%s）", err, strings.TrimSpace(outStr))
 		return entry, false, errors.New(entry.Error)
 	}
 
 	sumHex, err := fileSHA256(archivePath)
 	if err != nil {
 		_ = os.Remove(archivePath)
-		entry.Error = fmt.Sprintf("sha256 %s: %v", archivePath, err)
+		entry.Error = fmt.Sprintf("计算归档 SHA-256 失败（%s）：%v", archivePath, err)
 		return entry, false, errors.New(entry.Error)
 	}
 
@@ -812,21 +813,21 @@ func executeBackupThenTrash(ctx context.Context, it plan.PlanEntry, opts Options
 	}
 	manifest.Items = append(manifest.Items, mItem)
 	if err := writeManifestAndRestore(sessionDir, manifest); err != nil {
-		entry.Error = fmt.Sprintf("write manifest/restore.sh: %v", err)
+		entry.Error = fmt.Sprintf("写入 manifest.json 或 restore.sh 失败：%v", err)
 		return entry, false, errors.New(entry.Error)
 	}
 
 	// Only after archive + tar -tf + SHA-256 + manifest.json + restore.sh all succeed -> Trash sources!
 	for _, ap := range absPaths {
 		if err := opts.TrashFn(ap); err != nil {
-			entry.Error = fmt.Sprintf("archive saved at %s, but trash %s failed: %v", archivePath, ap, err)
+			entry.Error = fmt.Sprintf("归档已保存至 %s，但移入废纸篓失败（%s）：%v", archivePath, ap, err)
 			return entry, false, errors.New(entry.Error)
 		}
 	}
 
 	manifest.Items[len(manifest.Items)-1].Trashed = true
 	if err := writeManifestAndRestore(sessionDir, manifest); err != nil {
-		entry.Error = fmt.Sprintf("update manifest trashed state: %v", err)
+		entry.Error = fmt.Sprintf("更新 manifest.json 移入废纸篓状态失败：%v", err)
 		return entry, false, errors.New(entry.Error)
 	}
 
@@ -857,12 +858,12 @@ func writeManifestAndRestore(sessionDir string, m *Manifest) error {
 		if it.Gzip {
 			extractFlag = "-xzf"
 		}
-		fmt.Fprintf(&b, "echo \"Verifying %s...\"\n", arcBase)
+		fmt.Fprintf(&b, "echo \"正在校验 %s...\"\n", arcBase)
 		fmt.Fprintf(&b, "echo \"%s  $SCRIPT_DIR/%s\" | shasum -a 256 -c -\n", it.SHA256, arcBase)
 		fmt.Fprintf(&b, "mkdir -p %s\n", shellQuote(it.ParentDir))
 		fmt.Fprintf(&b, "tar %s \"$SCRIPT_DIR/%s\" -C %s\n\n", extractFlag, arcBase, shellQuote(it.ParentDir))
 	}
-	b.WriteString("echo \"All archives verified and restored.\"\n")
+	b.WriteString("echo \"所有归档均已校验并恢复完成。\"\n")
 
 	rPath := filepath.Join(sessionDir, "restore.sh")
 	return atomicWriteMode(rPath, []byte(b.String()), 0o755)
@@ -1068,7 +1069,7 @@ func shellQuote(s string) string {
 
 // ConfirmPrompt reads an interactive yes/no confirmation from r.
 func ConfirmPrompt(r io.Reader, w io.Writer) bool {
-	fmt.Fprint(w, "Confirm execution? Type 'yes' to proceed: ")
+	fmt.Fprint(w, "确认执行以上清理计划？输入 yes 继续：")
 	sc := bufio.NewScanner(r)
 	if !sc.Scan() {
 		return false

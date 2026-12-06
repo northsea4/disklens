@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/northsea4/disklens/internal/config"
@@ -102,5 +104,37 @@ func TestImportFindingsRejectsEmptyObjectWithoutFindingsKey(t *testing.T) {
 	cmd := newImportFindingsCmd()
 	if err := cmd.RunE(cmd, []string{badFile}); err == nil {
 		t.Fatalf("expected import-findings to reject {} without findings key")
+	}
+}
+
+func TestRootCmdChineseHelpAndVersion(t *testing.T) {
+	root := newRootCmd(t.TempDir())
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute --help failed: %v", err)
+	}
+	helpText := out.String()
+	for _, want := range []string{"用法:", "可用命令:", "参数:", "显示帮助信息", "显示版本号", "查看任意子命令的帮助说明"} {
+		if !strings.Contains(helpText, want) {
+			t.Fatalf("expected root --help output to contain %q, got:\n%s", want, helpText)
+		}
+	}
+
+	out.Reset()
+	rootSub := newRootCmd(t.TempDir())
+	rootSub.SetOut(&out)
+	rootSub.SetErr(&out)
+	rootSub.SetArgs([]string{"apply", "--help"})
+	if err := rootSub.Execute(); err != nil {
+		t.Fatalf("execute apply --help failed: %v", err)
+	}
+	subText := out.String()
+	for _, want := range []string{"用法:", "参数:", "全局参数:", "实际执行冷备归档"} {
+		if !strings.Contains(subText, want) {
+			t.Fatalf("expected apply --help output to contain %q, got:\n%s", want, subText)
+		}
 	}
 }

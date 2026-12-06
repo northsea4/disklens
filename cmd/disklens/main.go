@@ -33,13 +33,23 @@ var (
 
 func main() {
 	home, _ := os.UserHomeDir()
-	rootCmd := &cobra.Command{
-		Use:     "disklens",
-		Short:   "Agent-native, human-reviewed macOS disk analyzer & safe cleanup engine",
-		Version: version,
+	rootCmd := newRootCmd(home)
+
+	if err := rootCmd.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
 	}
-	rootCmd.PersistentFlags().StringVar(&flagConfig, "config", config.DefaultConfigPath(home), "Path to config.yaml")
-	rootCmd.PersistentFlags().StringVar(&flagDataDir, "data-dir", config.DefaultDataDir(home), "Path to data directory")
+}
+
+func newRootCmd(home string) *cobra.Command {
+	rootCmd := &cobra.Command{
+		Use:           "disklens",
+		Short:         "面向 macOS 的深度磁盘透视与人机共审安全清理工具",
+		Version:       version,
+		SilenceErrors: true,
+	}
+	rootCmd.PersistentFlags().StringVar(&flagConfig, "config", config.DefaultConfigPath(home), "config.yaml 配置文件路径")
+	rootCmd.PersistentFlags().StringVar(&flagDataDir, "data-dir", config.DefaultDataDir(home), "数据目录路径（存放快照、结论、计划与历史）")
 
 	rootCmd.AddCommand(
 		newScanCmd(home),
@@ -51,10 +61,86 @@ func main() {
 		newApplyCmd(home),
 	)
 
-	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, "Error:", err)
-		os.Exit(1)
+	configureChineseCLI(rootCmd)
+	return rootCmd
+}
+
+const chineseUsageTemplate = `用法:{{if .Runnable}}
+  {{.UseLine}}{{end}}{{if .HasAvailableSubCommands}}
+  {{.CommandPath}} [命令]{{end}}{{if gt (len .Aliases) 0}}
+
+别名:
+  {{.NameAndAliases}}{{end}}{{if .HasExample}}
+
+示例:
+{{.Example}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
+
+可用命令:{{range $cmds}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{else}}{{range $group := .Groups}}
+
+{{.Title}}{{range $cmds}}{{if (and (eq .GroupID $group.ID) (or .IsAvailableCommand (eq .Name "help")))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{if not .AllChildCommandsHaveGroup}}
+
+其他命令:{{range $cmds}}{{if (and (eq .GroupID "") (or .IsAvailableCommand (eq .Name "help")))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
+
+参数:
+{{.LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
+
+全局参数:
+{{.InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasHelpSubCommands}}
+
+附加帮助主题:{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
+  {{rpad .CommandPath .CommandPathPadding}} {{.Short}}{{end}}{{end}}{{end}}{{if .HasAvailableSubCommands}}
+
+使用 "{{.CommandPath}} [命令] --help" 查看子命令的详细说明。{{end}}
+`
+
+func configureChineseCLI(root *cobra.Command) {
+	root.SetVersionTemplate("disklens {{.Version}}\n")
+	root.SetUsageTemplate(chineseUsageTemplate)
+	root.InitDefaultHelpCmd()
+	root.InitDefaultCompletionCmd()
+	root.InitDefaultVersionFlag()
+	if f := root.Flags().Lookup("version"); f != nil {
+		f.Usage = "显示版本号"
 	}
+
+	for _, c := range root.Commands() {
+		switch c.Name() {
+		case "help":
+			c.Use = "help [命令]"
+			c.Short = "查看任意子命令的帮助说明"
+			c.Long = "显示指定命令的详细用法与参数说明。"
+		case "completion":
+			c.Short = "生成指定 Shell 的自动补全脚本"
+			c.Long = "生成 bash、zsh、fish 或 powershell 的命令行自动补全脚本。"
+			for _, sub := range c.Commands() {
+				switch sub.Name() {
+				case "bash":
+					sub.Short = "生成 bash 自动补全脚本"
+				case "zsh":
+					sub.Short = "生成 zsh 自动补全脚本"
+				case "fish":
+					sub.Short = "生成 fish 自动补全脚本"
+				case "powershell":
+					sub.Short = "生成 powershell 自动补全脚本"
+				}
+			}
+		}
+	}
+
+	var setHelpFlag func(*cobra.Command)
+	setHelpFlag = func(c *cobra.Command) {
+		c.InitDefaultHelpFlag()
+		if f := c.Flags().Lookup("help"); f != nil {
+			f.Usage = "显示帮助信息"
+		}
+		for _, sub := range c.Commands() {
+			setHelpFlag(sub)
+		}
+	}
+	setHelpFlag(root)
 }
 
 func newScanCmd(home string) *cobra.Command {
@@ -62,19 +148,19 @@ func newScanCmd(home string) *cobra.Command {
 	var threads int
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Run high-speed read-only APFS scan and store a compressed snapshot",
+		Short: "执行高速只读 APFS 磁盘扫描并保存压缩快照",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(flagConfig)
 			if err != nil {
 				return err
 			}
-			fmt.Println("Collecting macOS system context (FDA, APFS snapshots, installed apps, external volumes)...")
+			fmt.Println("正在采集 macOS 系统上下文（完全磁盘访问权限、APFS 本地快照、已装应用、外置卷）...")
 			sysCtx := macos.CollectContext(home)
 			if !sysCtx.FDA.Granted {
-				fmt.Printf("  [!] Full Disk Access NOT fully granted (denied: %v).\n", sysCtx.FDA.Denied)
-				fmt.Println("      Tip: Grant your terminal Full Disk Access in System Settings -> Privacy & Security.")
+				fmt.Printf("  [!] 未完整授予完全磁盘访问权限（被拒路径：%v）。\n", sysCtx.FDA.Denied)
+				fmt.Println("      提示：请在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」中为当前终端授权。")
 			} else {
-				fmt.Printf("  [OK] Full Disk Access granted · %d installed apps · %d localized Containers\n",
+				fmt.Printf("  [通过] 已授予完全磁盘访问权限 · 已识别 %d 个已装应用 · %d 个本地化容器目录\n",
 					len(sysCtx.InstalledApps), len(sysCtx.ContainerNames))
 			}
 
@@ -101,37 +187,37 @@ func newScanCmd(home string) *cobra.Command {
 				return err
 			}
 			fi, _ := os.Stat(outPath)
-			fmt.Printf("\n[DONE] Scanned %d files (%.2f GiB phys) in %.1fs\n",
+			fmt.Printf("\n[完成] 已扫描 %d 个文件（物理占用 %.2f GiB），耗时 %.1f 秒\n",
 				res.TotalFiles, float64(res.TotalPhys)/gib, res.ElapsedMs/1000.0)
 			if fi != nil {
-				fmt.Printf("       Snapshot saved: %s (%.1f KiB gzipped)\n", outPath, float64(fi.Size())/1024.0)
+				fmt.Printf("       快照已保存：%s（gzip 压缩后 %.1f KiB）\n", outPath, float64(fi.Size())/1024.0)
 			}
-			fmt.Printf("       SSD: %.1f / %.1f GiB used (%.1f%%), %.1f GiB free\n",
+			fmt.Printf("       系统盘 SSD：已用 %.1f / %.1f GiB（%.1f%%），可用 %.1f GiB\n",
 				float64(sysCtx.RootDisk.UsedBytes)/gib,
 				float64(sysCtx.RootDisk.TotalBytes)/gib,
 				sysCtx.RootDisk.UsedPct,
 				float64(sysCtx.RootDisk.FreeBytes)/gib,
 			)
 			for _, v := range sysCtx.ExternalVolumes {
-				fmt.Printf("       External: %s (%s) — %.1f GiB free / %.1f GiB total\n",
+				fmt.Printf("       外置卷：%s（%s）— 可用 %.1f GiB / 总计 %.1f GiB\n",
 					v.Path, v.FSType, float64(v.FreeBytes)/gib, float64(v.TotalBytes)/gib)
 			}
 			if len(sysCtx.APFSSnapshots) > 0 {
-				fmt.Printf("       APFS local snapshots detected: %d\n", len(sysCtx.APFSSnapshots))
+				fmt.Printf("       检测到 APFS 本地快照：%d 个\n", len(sysCtx.APFSSnapshots))
 			}
 			return nil
 		},
 	}
-	cmd.Flags().Uint64Var(&minDirMB, "min-dir-mb", 25, "Minimum directory size (MiB) kept in snapshot")
-	cmd.Flags().Uint64Var(&minFileMB, "min-file-mb", 100, "Minimum individual file size (MiB) recorded")
-	cmd.Flags().IntVar(&threads, "threads", 12, "Parallel worker threads")
+	cmd.Flags().Uint64Var(&minDirMB, "min-dir-mb", 25, "快照中保留的最小目录体积（MiB）")
+	cmd.Flags().Uint64Var(&minFileMB, "min-file-mb", 100, "单独记录的最小大文件体积（MiB）")
+	cmd.Flags().IntVar(&threads, "threads", 12, "并发扫描工作线程数")
 	return cmd
 }
 
 func newStatusCmd(home string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "Show disk summary, snapshot history, and evaluated rule highlights",
+		Short: "查看磁盘空间摘要、历史快照数量与规则评估高亮",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(flagConfig)
 			if err != nil {
@@ -173,17 +259,17 @@ func newStatusCmd(home string) *cobra.Command {
 				}
 			}
 
-			fmt.Printf("Latest snapshot : %s (stored snapshots: %d)\n", latest.ID, len(allFiles))
-			fmt.Printf("SSD capacity    : %.1f / %.1f GiB (%.1f%% used, %.1f GiB free)\n",
+			fmt.Printf("最新快照：%s（已保存 %d 份）\n", latest.ID, len(allFiles))
+			fmt.Printf("系统盘容量：已用 %.1f / %.1f GiB（%.1f%%），可用 %.1f GiB\n",
 				float64(latest.System.RootDisk.UsedBytes)/gib,
 				float64(latest.System.RootDisk.TotalBytes)/gib,
 				latest.System.RootDisk.UsedPct,
 				float64(latest.System.RootDisk.FreeBytes)/gib,
 			)
-			fmt.Printf("Evaluated items : %d pending (Safe: %.2f GiB · Review/Backup: %.2f GiB), %d ignored (%.2f GiB), %d watchdog alerts\n",
+			fmt.Printf("评估条目：%d 项待审（安全可清 %.2f GiB · 需审/建议冷备 %.2f GiB），%d 项已忽略（%.2f GiB），%d 项膨胀唤醒\n",
 				pendingCnt, float64(safeB)/gib, float64(revB)/gib, ignCnt, float64(ignB)/gib, wakeCnt)
 
-			fmt.Println("\nTop 12 Pending Candidates:")
+			fmt.Println("\n前 12 个待审候选项：")
 			shown := 0
 			for _, it := range items {
 				if it.Ignored && it.WakeReason == "" {
@@ -195,8 +281,8 @@ func newStatusCmd(home string) *cobra.Command {
 				} else if it.DeltaBytes < -50*1024*1024 {
 					deltaStr = fmt.Sprintf(" (%.2fG)", float64(it.DeltaBytes)/gib)
 				}
-				fmt.Printf("  %6.2f GiB%-10s [%-7s|%-5s] %s (%s)\n",
-					float64(it.PhysBytes)/gib, deltaStr, it.Risk, it.ReDownloadCost, it.Title, it.DisplayPath)
+				fmt.Printf("  %6.2f GiB%-10s [%s|%s] %s (%s)\n",
+					float64(it.PhysBytes)/gib, deltaStr, formatRiskLabel(it.Risk), formatCostLabel(it.ReDownloadCost), it.Title, it.DisplayPath)
 				shown++
 				if shown >= 12 {
 					break
@@ -215,7 +301,7 @@ func newDossierCmd(home string) *cobra.Command {
 	var outPath string
 	cmd := &cobra.Command{
 		Use:   "dossier",
-		Short: "Export privacy-safe metadata dossier of unexplained large directories for AI Agents",
+		Short: "导出未解释大目录的脱敏元数据取证包，供 AI Agent 分析",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(flagConfig)
 			if err != nil {
@@ -245,17 +331,17 @@ func newDossierCmd(home string) *cobra.Command {
 				if err := os.WriteFile(outPath, raw, 0o644); err != nil {
 					return err
 				}
-				fmt.Printf("Wrote %d unexplained suspects to %s\n", len(dos.Suspects), outPath)
+				fmt.Printf("已导出 %d 个待取证目录至 %s\n", len(dos.Suspects), outPath)
 				return nil
 			}
 			fmt.Println(string(raw))
 			return nil
 		},
 	}
-	cmd.Flags().IntVar(&topN, "top", 20, "Maximum unexplained directories to include")
-	cmd.Flags().Uint64Var(&minMB, "min-mb", 200, "Minimum directory size (MiB)")
-	cmd.Flags().BoolVar(&redact, "redact", false, "Redact local macOS username in output paths")
-	cmd.Flags().StringVarP(&outPath, "out", "o", "", "Write dossier JSON to file instead of stdout")
+	cmd.Flags().IntVar(&topN, "top", 20, "最多导出的未解释目录数量")
+	cmd.Flags().Uint64Var(&minMB, "min-mb", 200, "纳入导出的最小目录体积（MiB）")
+	cmd.Flags().BoolVar(&redact, "redact", false, "在输出路径中脱敏本机 macOS 用户名")
+	cmd.Flags().StringVarP(&outPath, "out", "o", "", "将取证包 JSON 写入指定文件（默认输出到标准输出）")
 	_ = home
 	return cmd
 }
@@ -263,7 +349,7 @@ func newDossierCmd(home string) *cobra.Command {
 func newImportFindingsCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "import-findings <findings.json>",
-		Short: "Import Agent semantic findings JSON into persistent cross-snapshot cache",
+		Short: "导入 AI Agent 的语义取证结论并持久化至跨快照缓存",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			raw, err := os.ReadFile(args[0])
@@ -276,14 +362,14 @@ func newImportFindingsCmd() *cobra.Command {
 					Findings *[]dossier.Finding `json:"findings"`
 				}
 				if err2 := json.Unmarshal(raw, &wrapper); err2 != nil || wrapper.Findings == nil {
-					return fmt.Errorf("parse findings json: expected array or object with \"findings\" field: %w", err)
+					return fmt.Errorf("解析取证结论 JSON 失败（需为 JSON 数组或包含 \"findings\" 字段的对象）: %w", err)
 				}
 				list = *wrapper.Findings
 			}
 			if err := dossier.SaveFindings(flagDataDir, list); err != nil {
 				return err
 			}
-			fmt.Printf("Imported %d Agent findings into %s\n", len(list), dossier.FindingsPath(flagDataDir))
+			fmt.Printf("已导入 %d 条 Agent 取证结论至 %s\n", len(list), dossier.FindingsPath(flagDataDir))
 			return nil
 		},
 	}
@@ -292,14 +378,14 @@ func newImportFindingsCmd() *cobra.Command {
 func newIgnoreCmd() *cobra.Command {
 	ignoreCmd := &cobra.Command{
 		Use:   "ignore",
-		Short: "Manage review ignore rules (still scanned & visible in Ignored tab with optional bloat alerts)",
+		Short: "管理审核忽略规则（仍参与扫描统计并在「已忽略」页可见，支持膨胀唤醒）",
 	}
 
 	var matchType, reason string
 	var warnAbove, warnGrowth float64
 	addCmd := &cobra.Command{
-		Use:   "add <path-or-glob-or-rule-id>",
-		Short: "Add or update an ignore rule",
+		Use:   "add <路径|通配符|规则ID>",
+		Short: "添加或更新一条审核忽略规则",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(flagConfig)
@@ -318,36 +404,36 @@ func newIgnoreCmd() *cobra.Command {
 			if err := config.Save(flagConfig, cfg); err != nil {
 				return err
 			}
-			fmt.Printf("Saved ignore rule %q in %s\n", args[0], flagConfig)
+			fmt.Printf("已将忽略规则 %q 保存至 %s\n", args[0], flagConfig)
 			return nil
 		},
 	}
-	addCmd.Flags().StringVar(&matchType, "type", "", "Match type: exact | glob | rule_id (auto-detected if omitted)")
-	addCmd.Flags().StringVar(&reason, "reason", "", "Optional note explaining why this item is ignored")
-	addCmd.Flags().Float64Var(&warnAbove, "warn-above-gb", 0, "Wake up item if size exceeds N GiB")
-	addCmd.Flags().Float64Var(&warnGrowth, "warn-growth-gb", 0, "Wake up item if growth since previous snapshot exceeds N GiB")
+	addCmd.Flags().StringVar(&matchType, "type", "", "匹配类型：exact | glob | rule_id（省略时自动识别）")
+	addCmd.Flags().StringVar(&reason, "reason", "", "可选备注，说明暂不清理该项的原因")
+	addCmd.Flags().Float64Var(&warnAbove, "warn-above-gb", 0, "当体积超过 N GiB 时重新唤醒该项")
+	addCmd.Flags().Float64Var(&warnGrowth, "warn-growth-gb", 0, "当较上次快照增长超过 N GiB 时重新唤醒该项")
 
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List all review ignore and scan-exclude rules",
+		Short: "列出所有审核忽略与扫描跳过规则",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(flagConfig)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Config: %s\n\nReview Ignore Rules (%d):\n", flagConfig, len(cfg.Ignore))
+			fmt.Printf("配置文件：%s\n\n审核忽略规则（%d 条）：\n", flagConfig, len(cfg.Ignore))
 			sort.Slice(cfg.Ignore, func(i, j int) bool { return cfg.Ignore[i].Match < cfg.Ignore[j].Match })
 			for _, r := range cfg.Ignore {
-				fmt.Printf("  [%-7s] %s", r.Type, r.Match)
+				fmt.Printf("  [%s] %s", formatIgnoreTypeLabel(r.Type), r.Match)
 				if r.Reason != "" {
 					fmt.Printf(" — %s", r.Reason)
 				}
 				if r.WarnAboveGB > 0 || r.WarnGrowthGB > 0 {
-					fmt.Printf(" (wake: >%.1fG / +%.1fG)", r.WarnAboveGB, r.WarnGrowthGB)
+					fmt.Printf("（唤醒阈值：>%.1fG / +%.1fG）", r.WarnAboveGB, r.WarnGrowthGB)
 				}
 				fmt.Println()
 			}
-			fmt.Printf("\nScan Exclude Paths (%d):\n", len(cfg.ScanExclude))
+			fmt.Printf("\n扫描跳过路径（%d 条）：\n", len(cfg.ScanExclude))
 			for _, p := range cfg.ScanExclude {
 				fmt.Printf("  - %s\n", p)
 			}
@@ -356,8 +442,8 @@ func newIgnoreCmd() *cobra.Command {
 	}
 
 	rmCmd := &cobra.Command{
-		Use:   "rm <match>",
-		Short: "Remove a review ignore rule",
+		Use:   "rm <匹配项>",
+		Short: "移除一条审核忽略规则",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(flagConfig)
@@ -365,12 +451,12 @@ func newIgnoreCmd() *cobra.Command {
 				return err
 			}
 			if !cfg.RemoveIgnore(args[0]) {
-				return fmt.Errorf("ignore rule %q not found", args[0])
+				return fmt.Errorf("未找到忽略规则 %q", args[0])
 			}
 			if err := config.Save(flagConfig, cfg); err != nil {
 				return err
 			}
-			fmt.Printf("Removed ignore rule %q\n", args[0])
+			fmt.Printf("已移除忽略规则 %q\n", args[0])
 			return nil
 		},
 	}
@@ -384,7 +470,7 @@ func newServeCmd(home string) *cobra.Command {
 	var port int
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Start embedded Web review dashboard (read & plan only; zero delete endpoints)",
+		Short: "启动内置 Web 审核看板（仅限只读审核与保存计划，无任何删除接口）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -397,8 +483,8 @@ func newServeCmd(home string) *cobra.Command {
 			}, os.Stdout)
 		},
 	}
-	cmd.Flags().BoolVar(&lan, "lan", false, "Listen on 0.0.0.0 with one-time random token and terminal QR code")
-	cmd.Flags().IntVar(&port, "port", 8765, "HTTP port to listen on")
+	cmd.Flags().BoolVar(&lan, "lan", false, "监听 0.0.0.0 并生成一次性随机令牌与终端二维码，支持局域网手机扫码审核")
+	cmd.Flags().IntVar(&port, "port", 8765, "Web 服务监听的 HTTP 端口")
 	return cmd
 }
 
@@ -410,7 +496,7 @@ func newApplyCmd(home string) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "apply [plan.json]",
-		Short: "Validate (dry-run by default) or safely execute a Cleanup Plan",
+		Short: "预演校验（默认 dry-run）或安全执行已保存的清理计划",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(flagConfig)
@@ -427,7 +513,7 @@ func newApplyCmd(home string) *cobra.Command {
 				}
 				var loaded plan.Plan
 				if err := json.Unmarshal(raw, &loaded); err != nil {
-					return fmt.Errorf("parse plan %s: %w", planPath, err)
+					return fmt.Errorf("解析清理计划 %s 失败: %w", planPath, err)
 				}
 				p = &loaded
 			} else {
@@ -436,7 +522,7 @@ func newApplyCmd(home string) *cobra.Command {
 					return err
 				}
 				if !exists {
-					return fmt.Errorf("no saved plan found at %s (review in `disklens serve` first)", plan.PlanPath(flagDataDir))
+					return fmt.Errorf("未在 %s 找到已保存的清理计划（请先运行 `disklens serve` 在看板中审阅并保存）", plan.PlanPath(flagDataDir))
 				}
 				p = loaded
 				planPath = plan.PlanPath(flagDataDir)
@@ -468,11 +554,11 @@ func newApplyCmd(home string) *cobra.Command {
 
 			printPlanSummary(p, rep, effectiveBackupRoot)
 			if rep.HasErrors {
-				return fmt.Errorf("plan validation failed; resolve errors above before applying")
+				return fmt.Errorf("清理计划校验未通过，请先解决以上错误再执行")
 			}
 
 			if !apply {
-				fmt.Println("\n[DRY-RUN] No files were modified or trashed. Re-run with `--apply` to execute.")
+				fmt.Println("\n[预演模式] 未修改或移走任何文件。确认无误后请附加 `--apply` 实际执行。")
 				return nil
 			}
 
@@ -483,17 +569,17 @@ func newApplyCmd(home string) *cobra.Command {
 				}
 			}
 			if actionable == 0 {
-				fmt.Println("\nNothing to execute (all items are marked keep).")
+				fmt.Println("\n没有待执行条目（所有条目均标记为保留）。")
 				return nil
 			}
 
 			if !yes {
 				fi, statErr := os.Stdin.Stat()
 				if statErr != nil || (fi.Mode()&os.ModeCharDevice) == 0 {
-					return fmt.Errorf("interactive terminal required for --apply confirmation (or pass --yes after explicit user approval)")
+					return fmt.Errorf("使用 --apply 进行交互确认需要终端环境（或在获用户明确同意后传入 --yes）")
 				}
 				if !executor.ConfirmPrompt(os.Stdin, os.Stdout) {
-					fmt.Println("Aborted by user.")
+					fmt.Println("用户已取消执行。")
 					return nil
 				}
 			}
@@ -505,28 +591,28 @@ func newApplyCmd(home string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("\n[DONE] Executed %d action(s)", len(execRep.HistoryEntries))
+			fmt.Printf("\n[完成] 已执行 %d 项清理操作", len(execRep.HistoryEntries))
 			if execRep.BackupSession != "" {
-				fmt.Printf(" · Cold backup session: %s", execRep.BackupSession)
+				fmt.Printf(" · 冷备目录：%s", execRep.BackupSession)
 			}
 			fmt.Println()
 			for _, iss := range execRep.Issues {
 				if iss.Level == "error" {
-					fmt.Fprintf(os.Stderr, "  [ERROR] %s: %s\n", iss.ItemID, iss.Message)
+					fmt.Fprintf(os.Stderr, "  [错误] %s：%s\n", iss.ItemID, iss.Message)
 				}
 			}
 			if execRep.HasErrors {
-				return fmt.Errorf("one or more items failed during apply; see history.json and stderr")
+				return fmt.Errorf("执行过程中有部分条目失败，请查看 history.json 与标准错误输出")
 			}
-			fmt.Println("Updated history.json and pruned completed items from plan.json. Refresh `disklens serve` to see updated tabs.")
+			fmt.Println("已更新 history.json 并从 plan.json 移除已完成项。刷新 `disklens serve` 看板即可查看最新状态。")
 			return nil
 		},
 	}
 
-	cmd.Flags().BoolVar(&apply, "apply", false, "Actually execute cold backup, Trash moves, and whitelisted CLI commands (default is dry-run)")
-	cmd.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation prompt (use only after explicit confirmation)")
-	cmd.Flags().BoolVar(&gzip, "gzip", false, "Compress cold backup tar archives with gzip (.tar.gz)")
-	cmd.Flags().StringVar(&backupRoot, "backup-root", "", "Override external volume directory for Cold Backup")
+	cmd.Flags().BoolVar(&apply, "apply", false, "实际执行冷备归档、移入废纸篓与白名单直清命令（默认仅预演校验）")
+	cmd.Flags().BoolVar(&yes, "yes", false, "跳过交互式确认提示（仅在获得明确确认后使用）")
+	cmd.Flags().BoolVar(&gzip, "gzip", false, "使用 gzip 压缩冷备 tar 归档（.tar.gz）")
+	cmd.Flags().StringVar(&backupRoot, "backup-root", "", "临时覆盖冷备归档的目标外置卷目录")
 	return cmd
 }
 
@@ -546,22 +632,22 @@ func printPlanSummary(p *plan.Plan, rep *executor.Report, backupRoot string) {
 			cmdB += it.PhysBytes
 		}
 	}
-	fmt.Printf("Plan summary (%d entries):\n", len(p.Items))
-	fmt.Printf("  - Trash          : %d item(s) (%.2f GiB)\n", trashCnt, float64(trashB)/gib)
-	fmt.Printf("  - Cold Backup    : %d item(s) (%.2f GiB) -> %s\n", backupCnt, float64(backupB)/gib, backupRoot)
-	fmt.Printf("  - Direct CLI     : %d item(s) (%.2f GiB) [不进废纸篓]\n", cmdCnt, float64(cmdB)/gib)
+	fmt.Printf("清理计划摘要（共 %d 项）：\n", len(p.Items))
+	fmt.Printf("  - 移至废纸篓   ：%d 项（%.2f GiB）\n", trashCnt, float64(trashB)/gib)
+	fmt.Printf("  - 外置冷备后清 ：%d 项（%.2f GiB）-> %s\n", backupCnt, float64(backupB)/gib, backupRoot)
+	fmt.Printf("  - 官方 CLI 直清：%d 项（%.2f GiB）[不进废纸篓]\n", cmdCnt, float64(cmdB)/gib)
 	for _, it := range p.Items {
 		if it.Action == plan.ActionKeep {
 			continue
 		}
-		fmt.Printf("    * [%-17s] %6.2f GiB  %s (%s)\n", it.Action, float64(it.PhysBytes)/gib, it.Title, it.DisplayPath)
+		fmt.Printf("    * [%s] %6.2f GiB  %s (%s)\n", formatActionLabel(it.Action), float64(it.PhysBytes)/gib, it.Title, it.DisplayPath)
 	}
 	if len(rep.Issues) > 0 {
-		fmt.Println("\nValidation checks:")
+		fmt.Println("\n预检结果：")
 		for _, iss := range rep.Issues {
-			tag := "WARN"
+			tag := "警告"
 			if iss.Level == "error" {
-				tag = "ERR "
+				tag = "错误"
 			}
 			if iss.ItemID != "" {
 				fmt.Printf("  [%s] (%s) %s\n", tag, iss.ItemID, iss.Message)
@@ -569,5 +655,63 @@ func printPlanSummary(p *plan.Plan, rep *executor.Report, backupRoot string) {
 				fmt.Printf("  [%s] %s\n", tag, iss.Message)
 			}
 		}
+	}
+}
+
+func formatRiskLabel(risk string) string {
+	switch risk {
+	case "safe":
+		return "安全"
+	case "review":
+		return "需审"
+	case "backup":
+		return "冷备"
+	case "redline":
+		return "红线"
+	default:
+		return risk
+	}
+}
+
+func formatCostLabel(cost string) string {
+	switch cost {
+	case "zero":
+		return "零重下"
+	case "low":
+		return "低重下"
+	case "high":
+		return "高重下"
+	case "irreplaceable":
+		return "不可重建"
+	default:
+		return cost
+	}
+}
+
+func formatActionLabel(action string) string {
+	switch action {
+	case plan.ActionTrash:
+		return "移至废纸篓"
+	case plan.ActionBackupThenTrash:
+		return "冷备后移至废纸篓"
+	case plan.ActionCommand:
+		return "官方 CLI 直清"
+	case plan.ActionKeep:
+		return "保留"
+	default:
+		return action
+	}
+}
+
+func formatIgnoreTypeLabel(t string) string {
+	switch t {
+	case config.MatchExact:
+		return "精确路径"
+	case config.MatchGlob:
+		return "通配规则"
+	case config.MatchRuleID:
+		return "规则ID"
+	default:
+		return t
 	}
 }

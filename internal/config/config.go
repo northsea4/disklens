@@ -70,11 +70,11 @@ func Load(path string) (*Config, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return DefaultConfig(), nil
 		}
-		return nil, fmt.Errorf("read config %s: %w", path, err)
+		return nil, fmt.Errorf("读取配置文件 %s 失败: %w", path, err)
 	}
 	cfg := DefaultConfig()
 	if err := yaml.Unmarshal(raw, cfg); err != nil {
-		return nil, fmt.Errorf("parse config %s (fix manually before overwriting): %w", path, err)
+		return nil, fmt.Errorf("解析配置文件 %s 失败（请手动修复，拒绝自动覆盖）: %w", path, err)
 	}
 	if cfg.Version == 0 {
 		cfg.Version = 1
@@ -139,13 +139,13 @@ func (c *Config) AddIgnore(rule IgnoreRule) error {
 		}
 	case MatchExact, MatchGlob, MatchRuleID:
 	default:
-		return fmt.Errorf("invalid ignore type %q: must be one of %s, %s, %s", rule.Type, MatchExact, MatchGlob, MatchRuleID)
+		return fmt.Errorf("无效的忽略类型 %q：必须为 %s、%s 或 %s", rule.Type, MatchExact, MatchGlob, MatchRuleID)
 	}
 	if strings.TrimSpace(rule.Match) == "" {
-		return fmt.Errorf("ignore match pattern must not be empty")
+		return fmt.Errorf("忽略规则的匹配模式不能为空")
 	}
 	if rule.WarnAboveGB < 0 || rule.WarnGrowthGB < 0 {
-		return fmt.Errorf("ignore watchdog thresholds must be non-negative")
+		return fmt.Errorf("膨胀唤醒阈值不能为负数")
 	}
 	if rule.CreatedAt == "" {
 		rule.CreatedAt = time.Now().Format("2006-01-02")
@@ -179,7 +179,7 @@ func (c *Config) RemoveIgnore(match string) bool {
 func (c *Config) AddScanExclude(p string) error {
 	p = strings.TrimSpace(p)
 	if p == "" {
-		return fmt.Errorf("scan_exclude path must not be empty")
+		return fmt.Errorf("扫描跳过路径（scan_exclude）不能为空")
 	}
 	for _, existing := range c.ScanExclude {
 		if existing == p {

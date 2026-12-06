@@ -106,7 +106,7 @@ func isSummaryDisplayPath(dp string) bool {
 // ValidatePlan validates structural invariants and redline safety on a Cleanup Plan.
 func ValidatePlan(p *Plan) error {
 	if p == nil {
-		return fmt.Errorf("plan is nil")
+		return fmt.Errorf("清理计划为空")
 	}
 	if p.Version == 0 {
 		p.Version = 1
@@ -114,26 +114,26 @@ func ValidatePlan(p *Plan) error {
 	seenIDs := make(map[string]bool, len(p.Items))
 	for i, it := range p.Items {
 		if strings.TrimSpace(it.ID) == "" {
-			return fmt.Errorf("plan item[%d] missing id", i)
+			return fmt.Errorf("清理计划第 %d 项缺少 id", i)
 		}
 		if seenIDs[it.ID] {
-			return fmt.Errorf("duplicate plan item id %q", it.ID)
+			return fmt.Errorf("清理计划存在重复的条目 id %q", it.ID)
 		}
 		seenIDs[it.ID] = true
 		switch it.Action {
 		case ActionKeep, ActionBackupThenTrash, ActionTrash, ActionCommand:
 		default:
-			return fmt.Errorf("plan item %q has invalid action %q", it.ID, it.Action)
+			return fmt.Errorf("清理计划条目 %q 包含无效动作 %q", it.ID, it.Action)
 		}
 		if it.Action != ActionKeep && it.Risk == "redline" {
-			return fmt.Errorf("redline item %q cannot be assigned action %q", it.ID, it.Action)
+			return fmt.Errorf("红线条目 %q 严禁分配清理动作 %q", it.ID, it.Action)
 		}
 		if it.Action == ActionCommand && strings.TrimSpace(it.Command) == "" {
-			return fmt.Errorf("command action for %q requires non-empty command", it.ID)
+			return fmt.Errorf("条目 %q 的直清动作缺少命令内容", it.ID)
 		}
 		if it.Action == ActionTrash || it.Action == ActionBackupThenTrash {
 			if len(ConcretePaths(it)) == 0 {
-				return fmt.Errorf("item %q requires at least one concrete path", it.ID)
+				return fmt.Errorf("条目 %q 至少需要一个具体路径", it.ID)
 			}
 		}
 	}
@@ -149,11 +149,11 @@ func LoadPlan(dataDir string) (plan *Plan, exists bool, err error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return &Plan{Version: 1, Items: []PlanEntry{}}, false, nil
 		}
-		return nil, true, fmt.Errorf("read plan %s: %w", p, err)
+		return nil, true, fmt.Errorf("读取清理计划 %s 失败: %w", p, err)
 	}
 	var out Plan
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, true, fmt.Errorf("parse plan %s: %w", p, err)
+		return nil, true, fmt.Errorf("解析清理计划 %s 失败: %w", p, err)
 	}
 	if out.Version == 0 {
 		out.Version = 1
@@ -192,11 +192,11 @@ func LoadHistory(dataDir string) (*HistoryFile, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return &HistoryFile{Entries: []HistoryEntry{}}, nil
 		}
-		return nil, fmt.Errorf("read history %s: %w", p, err)
+		return nil, fmt.Errorf("读取执行历史 %s 失败: %w", p, err)
 	}
 	var hf HistoryFile
 	if err := json.Unmarshal(raw, &hf); err != nil {
-		return nil, fmt.Errorf("parse history %s: %w", p, err)
+		return nil, fmt.Errorf("解析执行历史 %s 失败: %w", p, err)
 	}
 	if hf.Entries == nil {
 		hf.Entries = []HistoryEntry{}
@@ -215,7 +215,7 @@ func AppendHistory(dataDir string, entries []HistoryEntry) error {
 	}
 	hf, err := LoadHistory(dataDir)
 	if err != nil {
-		return fmt.Errorf("load existing history (refusing to overwrite): %w", err)
+		return fmt.Errorf("加载现有执行历史失败（拒绝覆盖）: %w", err)
 	}
 	hf.Entries = append(hf.Entries, entries...)
 	hf.UpdatedAt = time.Now().Format(time.RFC3339)

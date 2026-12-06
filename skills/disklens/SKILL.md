@@ -1,9 +1,9 @@
 ---
 name: disklens
-description: Use when analyzing or freeing macOS disk space with disklens, inspecting large directories via scan/status/dossier, identifying unknown folders into findings.json, launching the review UI (serve --lan), or previewing/executing a saved Cleanup Plan (apply).
+description: 当需要在 macOS 上使用 disklens 分析或释放磁盘空间、通过 scan/status/dossier 排查大体积目录、识别未知目录并写入 findings.json、启动 Web 审核看板（serve --lan），或预演与执行清理计划（apply）时使用。
 ---
 
-# disklens — Agent-Native macOS 磁盘透视与人机共审清理
+# disklens — macOS 深度磁盘透视与人机共审清理
 
 你负责协助用户在 macOS 上安全、可追溯、可回滚地透视并释放磁盘空间。**本工具采用「AI 取证 + 人类审核 + 终端确认执行」三权分立模型：Web 看板与 AI 仅限只读分析及生成计划，严禁在未经用户明确书面授权下执行 `disklens apply --apply` 或任何删除操作。**
 
@@ -71,15 +71,15 @@ disklens import-findings /tmp/disklens-findings.json
 - 本机浏览器审核：`disklens serve`
 - 手机局域网扫码审核（自动生成一次性 128-bit Token 与二维码）：`disklens serve --lan`
 - 引导用户在看板中：
-  1. 查看 **Physical Footprint**、**Growth Delta** 与 **Re-download Cost**；
+  1. 查看 **物理占用（Physical Footprint）**、**增长差值（Growth Delta）** 与 **重下成本（Re-download Cost）**；
   2. 为重要/不确定项挂载外置盘选择「冷备后清」（exFAT 盘会自动采用 BSD `.tar` 无损打包）；
-  3. 留意 **Direct CLI Purge**（官方 CLI 直清）的「不进废纸篓」醒目警告；
-  4. 对暂不清理但需持续监控的目录配置 **Review Ignore** 与 **Bloat Watchdog** 阈值（也可在终端用 `disklens ignore add`）；
+  3. 留意 **官方 CLI 直清（Direct CLI Purge）** 的「不进废纸篓」醒目警告；
+  4. 对暂不清理但需持续监控的目录配置 **审核忽略（Review Ignore）** 与 **膨胀唤醒（Bloat Watchdog）** 阈值（也可在终端用 `disklens ignore add`）；
   5. 点击「直接保存到电脑」写入 `plan.json`。
 - **完成判据**：用户确认已在看板保存 `plan.json`（或已通过导出获取计划 JSON）。
 
 ### 第 5 步：终端只读预演与显式确认执行
-1. 先运行只读预演，并向用户汇报逐项校验结果（红线检查、外置盘余量、`Direct CLI Purge` 提示、运行中进程警告）：
+1. 先运行只读预演，并向用户汇报逐项校验结果（红线检查、外置盘余量、官方 CLI 直清提示、运行中进程警告）：
    ```bash
    disklens apply
    ```
