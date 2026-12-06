@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/northsea4/disklens/internal/config"
@@ -48,5 +49,158 @@ func TestBuiltinRulesPreserveModules2(t *testing.T) {
 	}
 	if !foundTransforms || !foundModules {
 		t.Fatalf("expected both gradle-transforms and gradle-modules-2, got %v %v", foundTransforms, foundModules)
+	}
+}
+
+func TestMobileSyncIsRedlineAndNeverOrphan(t *testing.T) {
+	all, err := LoadAll("")
+	if err != nil {
+		t.Fatalf("LoadAll failed: %v", err)
+	}
+	home := "/Users/tester"
+	msPath := home + "/Library/Application Support/MobileSync"
+	snap := &snapshot.Snapshot{
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: msPath, Phys: 3 << 30, Files: 1200, MTime: 1700000000},
+			},
+		},
+	}
+
+	items, _ := Evaluate(snap, map[string]int64{}, config.DefaultConfig(), all)
+	var gotRedline bool
+	for _, it := range items {
+		if it.Source == "orphan" && it.DisplayPath == "~/Library/Application Support/MobileSync" {
+			t.Fatalf("MobileSync must never be flagged as orphan: %+v", it)
+		}
+		if it.RuleID == "redline-mobilesync" {
+			gotRedline = true
+			if it.Risk != "redline" || it.ActionMode != "redline" || it.DefaultAction != "keep" {
+				t.Fatalf("unexpected MobileSync redline item: %+v", it)
+			}
+		}
+	}
+	if !gotRedline {
+		t.Fatalf("expected redline-mobilesync rule match for MobileSync")
+	}
+
+	// Even with no rules loaded, detectOrphanApps must ignore MobileSync case-insensitively.
+	orphanOnly, _ := Evaluate(snap, map[string]int64{}, config.DefaultConfig(), nil)
+	for _, it := range orphanOnly {
+		if it.DisplayPath == "~/Library/Application Support/MobileSync" {
+			t.Fatalf("detectOrphanApps must skip MobileSync even without builtin rules, got %+v", it)
+		}
+	}
+}
+
+func TestProjectArtifactIDStableAcrossRankChanges(t *testing.T) {
+	home := "/Users/tester"
+	pA := home + "/dev/group1/app/node_modules"
+	pB := home + "/dev/group2/app/node_modules"
+
+	snap1 := &snapshot.Snapshot{
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: pA, Phys: 500 << 20, Files: 100, MTime: 1700000000},
+				{Path: pB, Phys: 200 << 20, Files: 80, MTime: 1700000000},
+			},
+		},
+	}
+	snap2 := &snapshot.Snapshot{
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: pA, Phys: 200 << 20, Files: 100, MTime: 1700000000},
+				{Path: pB, Phys: 900 << 20, Files: 80, MTime: 1700000000},
+			},
+		},
+	}
+
+	items1, _ := Evaluate(snap1, map[string]int64{}, config.DefaultConfig(), nil)
+	items2, _ := Evaluate(snap2, map[string]int64{}, config.DefaultConfig(), nil)
+
+	idByPath := func(items []ReviewItem) map[string]string {
+		m := make(map[string]string, len(items))
+		for _, it := range items {
+			m[it.DisplayPath] = it.ID
+		}
+		return m
+	}
+	m1 := idByPath(items1)
+	m2 := idByPath(items2)
+
+	idA1, idB1 := m1["~/dev/group1/app/node_modules"], m1["~/dev/group2/app/node_modules"]
+	idA2, idB2 := m2["~/dev/group1/app/node_modules"], m2["~/dev/group2/app/node_modules"]
+	if idA1 == "" || idB1 == "" {
+		t.Fatalf("missing artifact IDs: %+v", m1)
+	}
+	if idA1 != idA2 || idB1 != idB2 {
+		t.Fatalf("artifact IDs drifted across rank changes: round1=(%s,%s) round2=(%s,%s)", idA1, idB1, idA2, idB2)
+	}
+	if idA1 == idB1 {
+		t.Fatalf("distinct paths with same proj/bn must have distinct IDs, both got %s", idA1)
+	}
+	if !strings.HasPrefix(idA1, "artifact-") || strings.HasPrefix(idA1, "artifact-1-") || strings.HasPrefix(idA1, "artifact-2-") {
+		t.Fatalf("unexpected artifact ID format: %s", idA1)
+	}
+}
+
+func TestResolveRulePathsUsesSnapshotWithoutHostFS(t *testing.T) {
+	home := "/nonexistent-offline-home-xyz"
+	snap := &snapshot.Snapshot{
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: home + "/Library/Caches/JetBrains/GoLand2025.1", Phys: 2 << 30, Files: 200},
+				{Path: home + "/Library/Caches/JetBrains/GoLand2025.1/caches", Phys: 1500 << 20, Files: 150},
+				{Path: home + "/Library/Caches/JetBrains/GoLand2025.1/plugins", Phys: 500 << 20, Files: 50},
+				{Path: home + "/Library/Application Support/Google/Chrome/Profile 1/Service Worker/CacheStorage", Phys: 300 << 20, Files: 40},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: home + "/Downloads/ubuntu-24.04.iso", Phys: 4 << 30, MTime: 1700000000},
+			},
+		},
+	}
+
+	all, err := LoadAll("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	all = append(all, Rule{
+		ID:             "custom-iso",
+		Title:          "Large ISO",
+		Category:       "镜像",
+		Risk:           "review",
+		ReDownloadCost: "low",
+		ActionMode:     "trash",
+		DefaultAction:  "keep",
+		Paths:          []string{"~/Downloads/*.iso"},
+		Explain:        "ISO image",
+	})
+
+	items, _ := Evaluate(snap, map[string]int64{}, config.DefaultConfig(), all)
+	byRule := make(map[string]ReviewItem, len(items))
+	for _, it := range items {
+		byRule[it.RuleID] = it
+	}
+
+	jb, ok := byRule["jetbrains-indexes"]
+	if !ok {
+		t.Fatalf("expected jetbrains-indexes to match purely from snapshot")
+	}
+	if len(jb.Paths) != 1 || jb.Paths[0] != "~/Library/Caches/JetBrains/GoLand2025.1/caches" {
+		t.Fatalf("expected jetbrains-indexes to preserve plugins, got %v", jb.Paths)
+	}
+	if _, ok := byRule["jetbrains-plugin-zips"]; !ok {
+		t.Fatalf("expected jetbrains-plugin-zips glob rule to match from snapshot")
+	}
+	if _, ok := byRule["chrome-sw-cache"]; !ok {
+		t.Fatalf("expected chrome-sw-cache glob rule to match from snapshot")
+	}
+	iso, ok := byRule["custom-iso"]
+	if !ok || iso.PhysBytes != 4<<30 {
+		t.Fatalf("expected custom-iso file glob rule to match from snapshot fileMap, got %+v (ok=%v)", iso, ok)
 	}
 }

@@ -224,3 +224,13 @@ rules:
     default_action: keep
     paths: ["~/Library/Application Support/Google/Chrome"]
     explain: "包含所有 Profile 的书签、扩展与登录态，切勿整目录删除；仅可清理上方拆出的独立缓存项或在浏览器内删除无用 Profile。"
+
+  - id: redline-mobilesync
+    title: iPhone/iPad 本地设备备份 (MobileSync，严禁直接删除)
+    category: 红线保护 (请在软件内管理)
+    risk: redline
+    re_download_cost: irreplaceable
+    action_mode: redline
+    default_action: keep
+    paths: ["~/Library/Application Support/MobileSync"]
+    explain: "iPhone/iPad 本地整机备份（可能包含未上云照片与聊天记录），严禁直接删除；请在 Finder → 设备管理备份 中清理。"

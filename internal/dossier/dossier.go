@@ -2,12 +2,15 @@ package dossier
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/northsea4/disklens/internal/config"
 	"github.com/northsea4/disklens/internal/macos"
 	"github.com/northsea4/disklens/internal/rules"
 	"github.com/northsea4/disklens/internal/scanner"
@@ -64,7 +67,7 @@ func LoadFindings(dataDir string) (map[string]Finding, error) {
 	p := FindingsPath(dataDir)
 	raw, err := os.ReadFile(p)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return out, nil
 		}
 		return nil, err
@@ -83,7 +86,10 @@ func SaveFindings(dataDir string, findings []Finding) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return err
 	}
-	existing, _ := LoadFindings(dataDir)
+	existing, err := LoadFindings(dataDir)
+	if err != nil {
+		return fmt.Errorf("load existing findings (refusing to overwrite): %w", err)
+	}
 	now := time.Now().Format(time.RFC3339)
 	for _, f := range findings {
 		if f.AnalyzedAt == "" {
@@ -306,64 +312,95 @@ func contractHome(home, p string) string {
 	return p
 }
 
-// MergeFindings overlays cached Agent findings onto existing ReviewItems (or adds new ones).
-func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map[string]int64, cached map[string]Finding) []rules.ReviewItem {
-	if len(cached) == 0 {
+// MergeFindings overlays cached Agent findings onto existing ReviewItems (or adds new ones),
+// evaluates review ignore & bloat watchdog status, and sorts items descending by PhysBytes.
+func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map[string]int64, cfg *config.Config, cached map[string]Finding) []rules.ReviewItem {
+	if snap == nil {
 		return items
 	}
 	home := snap.System.HomeDir
-	dirMap := make(map[string]scanner.DirEntry, len(snap.Scan.Dirs))
-	for _, d := range snap.Scan.Dirs {
-		dirMap[d.Path] = d
-	}
-
-	idxByPath := make(map[string]int, len(items))
-	for i, it := range items {
-		idxByPath[it.DisplayPath] = i
-		for _, p := range it.Paths {
-			idxByPath[p] = i
+	if len(cached) > 0 {
+		dirMap := make(map[string]scanner.DirEntry, len(snap.Scan.Dirs))
+		for _, d := range snap.Scan.Dirs {
+			dirMap[d.Path] = d
 		}
-	}
 
-	for path, f := range cached {
-		if idx, exists := idxByPath[path]; exists {
-			// Enrich suspected-orphan / generic items with Agent explanation
-			if items[idx].Source == "orphan" {
-				items[idx].Title = f.Title
-				items[idx].Explain = f.Explain
-				items[idx].Risk = f.Risk
-				items[idx].ReDownloadCost = f.ReDownloadCost
-				items[idx].ActionMode = f.ActionMode
-				items[idx].DefaultAction = f.RecommendedAction
-				items[idx].Source = "agent"
+		idxByPath := make(map[string]int, len(items)*2)
+		for i, it := range items {
+			idxByPath[it.DisplayPath] = i
+			idxByPath[contractHome(home, it.DisplayPath)] = i
+			for _, p := range it.Paths {
+				idxByPath[p] = i
+				idxByPath[contractHome(home, p)] = i
 			}
-			continue
 		}
-		abs := path
-		if strings.HasPrefix(path, "~/") {
-			abs = filepath.Join(home, path[2:])
+
+		paths := make([]string, 0, len(cached))
+		for p := range cached {
+			paths = append(paths, p)
 		}
-		d, ok := dirMap[abs]
-		if !ok || d.Phys == 0 {
-			continue
+		sort.Strings(paths)
+
+		for _, path := range paths {
+			f := cached[path]
+			lookupKey := contractHome(home, path)
+			idx, exists := idxByPath[path]
+			if !exists {
+				idx, exists = idxByPath[lookupKey]
+			}
+			if exists {
+				// Enrich suspected-orphan / generic items with Agent explanation
+				if items[idx].Source == "orphan" {
+					items[idx].Title = f.Title
+					if f.Category != "" {
+						items[idx].Category = f.Category
+					}
+					items[idx].Explain = f.Explain
+					items[idx].Risk = f.Risk
+					items[idx].ReDownloadCost = f.ReDownloadCost
+					items[idx].ActionMode = f.ActionMode
+					items[idx].DefaultAction = f.RecommendedAction
+					items[idx].Source = "agent"
+					rules.ApplyIgnore(cfg, home, &items[idx])
+				}
+				continue
+			}
+			abs := path
+			if strings.HasPrefix(path, "~/") {
+				abs = filepath.Join(home, path[2:])
+			}
+			d, ok := dirMap[abs]
+			if !ok || d.Phys == 0 {
+				continue
+			}
+			dispPath := contractHome(home, abs)
+			it := rules.ReviewItem{
+				ID:             "agent-" + strings.ReplaceAll(strings.TrimPrefix(dispPath, "~/"), "/", "_"),
+				Source:         "agent",
+				Title:          f.Title,
+				Category:       f.Category,
+				Risk:           f.Risk,
+				ReDownloadCost: f.ReDownloadCost,
+				ActionMode:     f.ActionMode,
+				DefaultAction:  f.RecommendedAction,
+				DisplayPath:    dispPath,
+				Paths:          []string{dispPath},
+				Explain:        f.Explain,
+				PhysBytes:      d.Phys,
+				DeltaBytes:     deltas[abs],
+				Files:          d.Files,
+				MTime:          time.Unix(d.MTime, 0).Format("2006-01-02"),
+			}
+			rules.ApplyIgnore(cfg, home, &it)
+			items = append(items, it)
 		}
-		items = append(items, rules.ReviewItem{
-			ID:             "agent-" + strings.ReplaceAll(strings.TrimPrefix(path, "~/"), "/", "_"),
-			Source:         "agent",
-			Title:          f.Title,
-			Category:       f.Category,
-			Risk:           f.Risk,
-			ReDownloadCost: f.ReDownloadCost,
-			ActionMode:     f.ActionMode,
-			DefaultAction:  f.RecommendedAction,
-			DisplayPath:    path,
-			Paths:          []string{path},
-			Explain:        f.Explain,
-			PhysBytes:      d.Phys,
-			DeltaBytes:     deltas[abs],
-			Files:          d.Files,
-			MTime:          time.Unix(d.MTime, 0).Format("2006-01-02"),
-		})
 	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].PhysBytes != items[j].PhysBytes {
+			return items[i].PhysBytes > items[j].PhysBytes
+		}
+		return items[i].ID < items[j].ID
+	})
 	return items
 }

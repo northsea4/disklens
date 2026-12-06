@@ -138,8 +138,11 @@ func newStatusCmd(home string) *cobra.Command {
 				return err
 			}
 			items, _ := rules.Evaluate(latest, deltas, cfg, ruleList)
-			cached, _ := dossier.LoadFindings(flagDataDir)
-			items = dossier.MergeFindings(items, latest, deltas, cached)
+			cached, err := dossier.LoadFindings(flagDataDir)
+			if err != nil {
+				return err
+			}
+			items = dossier.MergeFindings(items, latest, deltas, cfg, cached)
 
 			var safeB, revB, ignB uint64
 			var pendingCnt, ignCnt, wakeCnt int
@@ -291,13 +294,15 @@ func newIgnoreCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg.AddIgnore(config.IgnoreRule{
+			if err := cfg.AddIgnore(config.IgnoreRule{
 				Match:        args[0],
 				Type:         matchType,
 				Reason:       reason,
 				WarnAboveGB:  warnAbove,
 				WarnGrowthGB: warnGrowth,
-			})
+			}); err != nil {
+				return err
+			}
 			if err := config.Save(flagConfig, cfg); err != nil {
 				return err
 			}

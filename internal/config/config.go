@@ -102,13 +102,20 @@ func Save(path string, cfg *Config) error {
 }
 
 // AddIgnore appends or updates an ignore rule cleanly.
-func (c *Config) AddIgnore(rule IgnoreRule) {
-	if rule.Type == "" {
+func (c *Config) AddIgnore(rule IgnoreRule) error {
+	switch rule.Type {
+	case "":
 		if strings.ContainsAny(rule.Match, "*?[") {
 			rule.Type = MatchGlob
 		} else {
 			rule.Type = MatchExact
 		}
+	case MatchExact, MatchGlob, MatchRuleID:
+	default:
+		return fmt.Errorf("invalid ignore type %q: must be one of %s, %s, %s", rule.Type, MatchExact, MatchGlob, MatchRuleID)
+	}
+	if strings.TrimSpace(rule.Match) == "" {
+		return fmt.Errorf("ignore match pattern must not be empty")
 	}
 	if rule.CreatedAt == "" {
 		rule.CreatedAt = time.Now().Format("2006-01-02")
@@ -116,10 +123,11 @@ func (c *Config) AddIgnore(rule IgnoreRule) {
 	for i := range c.Ignore {
 		if c.Ignore[i].Match == rule.Match && c.Ignore[i].Type == rule.Type {
 			c.Ignore[i] = rule
-			return
+			return nil
 		}
 	}
 	c.Ignore = append(c.Ignore, rule)
+	return nil
 }
 
 // RemoveIgnore removes matching ignore rules and returns true if any were removed.

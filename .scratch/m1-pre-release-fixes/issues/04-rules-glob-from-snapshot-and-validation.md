@@ -1,6 +1,6 @@
 # 04: 规则通配匹配改读 Snapshot 与 Ignore Type 校验
 
-Status: ready-for-agent
+Status: resolved
 
 ## 背景
 
@@ -13,3 +13,7 @@ Status: ready-for-agent
 1. `resolveRulePaths` 改为直接基于 `dirMap`（和 `fileMap`）执行通配匹配，摆脱对实时文件系统的耦合。
 2. `config.AddIgnore` 改为返回 `error`，显式校验 `Type` 仅接受 `""` / `exact` / `glob` / `rule_id`。
 3. `ScanMacOS` 对非 `ErrNotExist` 的扫描失败向 `OnProgress` 输出告警并累计错误数。
+
+## Comments
+
+- `resolveRulePaths` 已改为基于快照 `dirMap` 与 `fileMap` 执行通配与保留匹配，脱离实时磁盘依赖；`config.AddIgnore` 改为返回 `error` 并校验 `Type`（仅允许 `""`/`exact`/`glob`/`rule_id`）及非空匹配项；`ScanMacOS` 通过 `scanTargetList` 对非 `os.ErrNotExist` 失败输出告警并累计 `Errors`。单测均已覆盖。

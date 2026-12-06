@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"crypto/sha256"
 	"embed"
 	"fmt"
 	"os"
@@ -130,7 +131,7 @@ func Evaluate(snap *snapshot.Snapshot, deltas map[string]int64, cfg *config.Conf
 
 	// 1. Built-in & user YAML rules
 	for _, r := range ruleList {
-		resolved := resolveRulePaths(home, r.Paths, r.Preserve, dirMap)
+		resolved := resolveRulePaths(home, r.Paths, r.Preserve, dirMap, fileMap)
 		if len(resolved) == 0 {
 			continue
 		}
@@ -205,7 +206,7 @@ func Evaluate(snap *snapshot.Snapshot, deltas map[string]int64, cfg *config.Conf
 			Files:           totalFiles,
 			MTime:           fmtDate(maxMTime),
 		}
-		applyIgnore(cfg, home, &it)
+		ApplyIgnore(cfg, home, &it)
 		items = append(items, it)
 	}
 
@@ -221,7 +222,7 @@ func Evaluate(snap *snapshot.Snapshot, deltas map[string]int64, cfg *config.Conf
 	return items, coveredPaths
 }
 
-func resolveRulePaths(home string, patterns, preserve []string, dirMap map[string]scanner.DirEntry) []string {
+func resolveRulePaths(home string, patterns, preserve []string, dirMap map[string]scanner.DirEntry, fileMap map[string]scanner.FileEntry) []string {
 	presSet := make(map[string]bool, len(preserve))
 	for _, pr := range preserve {
 		presSet[pr] = true
@@ -232,17 +233,14 @@ func resolveRulePaths(home string, patterns, preserve []string, dirMap map[strin
 	addCandidate := func(p string) {
 		p = filepath.Clean(p)
 		if len(preserve) > 0 {
-			// Expand immediate children in dirMap, skipping preserved names
+			// Expand immediate children in dirMap and fileMap, skipping preserved names
 			prefix := p + "/"
 			for dp := range dirMap {
 				if !strings.HasPrefix(dp, prefix) {
 					continue
 				}
 				rest := dp[len(prefix):]
-				if strings.Contains(rest, "/") {
-					continue
-				}
-				if presSet[rest] {
+				if strings.Contains(rest, "/") || presSet[rest] {
 					continue
 				}
 				if !seen[dp] {
@@ -250,22 +248,54 @@ func resolveRulePaths(home string, patterns, preserve []string, dirMap map[strin
 					out = append(out, dp)
 				}
 			}
+			for fp := range fileMap {
+				if !strings.HasPrefix(fp, prefix) {
+					continue
+				}
+				rest := fp[len(prefix):]
+				if strings.Contains(rest, "/") || presSet[rest] {
+					continue
+				}
+				if !seen[fp] {
+					seen[fp] = true
+					out = append(out, fp)
+				}
+			}
 			return
 		}
-		if _, ok := dirMap[p]; ok && !seen[p] {
+		if _, ok := dirMap[p]; ok {
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+			return
+		}
+		if _, ok := fileMap[p]; ok && !seen[p] {
 			seen[p] = true
 			out = append(out, p)
 		}
 	}
 
 	for _, raw := range patterns {
-		exp := expandHome(home, raw)
+		exp := filepath.Clean(expandHome(home, raw))
 		if strings.ContainsAny(exp, "*?[") {
-			if matches, err := filepath.Glob(exp); err == nil {
-				sort.Strings(matches)
-				for _, m := range matches {
-					addCandidate(m)
+			matchedSet := make(map[string]bool)
+			var matches []string
+			for dp := range dirMap {
+				if ok, err := filepath.Match(exp, dp); err == nil && ok && !matchedSet[dp] {
+					matchedSet[dp] = true
+					matches = append(matches, dp)
 				}
+			}
+			for fp := range fileMap {
+				if ok, err := filepath.Match(exp, fp); err == nil && ok && !matchedSet[fp] {
+					matchedSet[fp] = true
+					matches = append(matches, fp)
+				}
+			}
+			sort.Strings(matches)
+			for _, m := range matches {
+				addCandidate(m)
 			}
 		} else {
 			addCandidate(exp)
@@ -342,11 +372,13 @@ func detectProjectArtifacts(home string, cfg *config.Config, dirMap map[string]s
 
 	nowSec := time.Now().Unix()
 	var items []ReviewItem
-	for idx, d := range top {
+	for _, d := range top {
 		covered[d.Path] = true
-		bn := filepath.Base(d.Path)
-		proj := filepath.Base(filepath.Dir(d.Path))
-		rel := contractHome(home, d.Path)
+		cleanPath := filepath.Clean(d.Path)
+		bn := filepath.Base(cleanPath)
+		proj := filepath.Base(filepath.Dir(cleanPath))
+		rel := filepath.ToSlash(contractHome(home, cleanPath))
+		sum := sha256.Sum256([]byte(rel))
 		cost := "low"
 		if bn == "build" || bn == ".build" || bn == "target" || bn == ".next" || bn == "dist" || bn == ".dart_tool" {
 			cost = "zero"
@@ -356,7 +388,7 @@ func detectProjectArtifacts(home string, cfg *config.Config, dirMap map[string]s
 			defAct = "trash"
 		}
 		it := ReviewItem{
-			ID:             fmt.Sprintf("artifact-%d-%s", idx+1, sanitizeID(proj+"-"+bn)),
+			ID:             fmt.Sprintf("artifact-%x-%s", sum[:4], sanitizeID(proj+"-"+bn)),
 			RuleID:         "project-artifact",
 			Source:         "artifact",
 			Title:          fmt.Sprintf("%s/%s", proj, bn),
@@ -373,7 +405,7 @@ func detectProjectArtifacts(home string, cfg *config.Config, dirMap map[string]s
 			Files:          d.Files,
 			MTime:          fmtDate(d.MTime),
 		}
-		applyIgnore(cfg, home, &it)
+		ApplyIgnore(cfg, home, &it)
 		items = append(items, it)
 	}
 	return items
@@ -395,7 +427,7 @@ func detectOrphanApps(home string, cfg *config.Config, snap *snapshot.Snapshot, 
 	isInstalled := func(folderName, localized string) bool {
 		fl := strings.ToLower(folderName)
 		ll := strings.ToLower(localized)
-		if strings.HasPrefix(fl, "com.apple.") || fl == "apple" || fl == "cloudkit" || fl == "crashreporter" || fl == "mobileSync" {
+		if strings.HasPrefix(fl, "com.apple.") || fl == "apple" || fl == "cloudkit" || fl == "crashreporter" || fl == "mobilesync" {
 			return true
 		}
 		if instBids[fl] || instNames[fl] || (ll != "" && instNames[ll]) {
@@ -459,15 +491,20 @@ func detectOrphanApps(home string, cfg *config.Config, snap *snapshot.Snapshot, 
 				Files:          d.Files,
 				MTime:          fmtDate(d.MTime),
 			}
-			applyIgnore(cfg, home, &it)
+			ApplyIgnore(cfg, home, &it)
 			items = append(items, it)
 		}
 	}
 	return items
 }
 
-func applyIgnore(cfg *config.Config, home string, it *ReviewItem) {
+// ApplyIgnore evaluates review ignore and bloat watchdog status on a ReviewItem.
+func ApplyIgnore(cfg *config.Config, home string, it *ReviewItem) {
 	if cfg == nil {
+		it.Ignored = false
+		it.IgnoreRule = ""
+		it.IgnoreReason = ""
+		it.WakeReason = ""
 		return
 	}
 	checkPath := it.DisplayPath
@@ -479,6 +516,11 @@ func applyIgnore(cfg *config.Config, home string, it *ReviewItem) {
 		it.IgnoreRule = r.Match
 		it.IgnoreReason = r.Reason
 		it.WakeReason = wake
+	} else {
+		it.Ignored = false
+		it.IgnoreRule = ""
+		it.IgnoreReason = ""
+		it.WakeReason = ""
 	}
 }
 

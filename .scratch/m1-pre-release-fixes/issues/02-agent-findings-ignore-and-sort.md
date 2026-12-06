@@ -1,6 +1,6 @@
 # 02: 为 MergeFindings 接入 Review Ignore、Bloat Watchdog 与排序
 
-Status: ready-for-agent
+Status: resolved
 
 ## 背景
 
@@ -11,3 +11,7 @@ Status: ready-for-agent
 1. 调整 `MergeFindings` 签名接收 `*config.Config`，对合并新增及覆写 `orphan` 的 **Review Item** 均执行 `MatchIgnore`，正确填充 `Ignored`、`IgnoreRule`、`IgnoreReason`、`WakeReason`。
 2. 合并完成后统一按 `PhysBytes` 降序排序。
 3. 在 `internal/dossier/dossier_test.go` 补充单测覆盖「Agent Finding 命中精确/Glob 忽略 + 触发膨胀唤醒 + 正确排序」。
+
+## Comments
+
+- `MergeFindings` 已接收 `*config.Config`，复用 `rules.ApplyIgnore` 对新增及覆写 `orphan` 的条目执行 **Review Ignore** 与 **Bloat Watchdog** 判定，并在末尾按 `PhysBytes` 降序稳定排序；单测已覆盖精确忽略、Glob 忽略、膨胀唤醒与排序。

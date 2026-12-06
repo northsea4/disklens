@@ -10,10 +10,12 @@ import "C"
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 	"time"
 	"unsafe"
 )
@@ -108,7 +110,7 @@ func ScanPath(rootPath string, opts Options) (*ScanResult, error) {
 		C.int(len(cExclPtrs)),
 	)
 	if rc != 0 {
-		return nil, fmt.Errorf("fast_scan(%s) failed with code %d", rootPath, int(rc))
+		return nil, fmt.Errorf("fast_scan(%s) failed: %w", rootPath, syscall.Errno(rc))
 	}
 
 	raw, err := os.ReadFile(tmpPath)
@@ -188,24 +190,72 @@ func ScanMacOS(opts SystemScanOptions) (*ScanResult, error) {
 		{"~/Library", filepath.Join(home, "Library"), allExcludes},
 	}
 
+	scanTargets := make([]scanTarget, len(targets))
+	for i, tg := range targets {
+		scanTargets[i] = scanTarget{label: tg.label, path: tg.path, excludes: tg.excludes}
+	}
+	merged := scanTargetList(scanTargets, opts, ScanPath)
+
+	// Fix home root total_phys to include ~/Library
+	dirMap := make(map[string]DirEntry, len(merged.Dirs))
+	for _, d := range merged.Dirs {
+		dirMap[d.Path] = d
+	}
+	if hEntry, ok := dirMap[home]; ok {
+		if libEntry, ok2 := dirMap[filepath.Join(home, "Library")]; ok2 {
+			hEntry.Phys += libEntry.Phys
+			hEntry.App += libEntry.App
+			hEntry.Files += libEntry.Files
+			dirMap[home] = hEntry
+			merged.Dirs = make([]DirEntry, 0, len(dirMap))
+			for _, d := range dirMap {
+				merged.Dirs = append(merged.Dirs, d)
+			}
+			sort.Slice(merged.Dirs, func(i, j int) bool { return merged.Dirs[i].Phys > merged.Dirs[j].Phys })
+		}
+	}
+
+	merged.ElapsedMs = float64(time.Since(t0).Milliseconds())
+	return merged, nil
+}
+
+type scanTarget struct {
+	label    string
+	path     string
+	excludes []string
+}
+
+func scanTargetList(targets []scanTarget, opts SystemScanOptions, scanFn func(string, Options) (*ScanResult, error)) *ScanResult {
 	dirMap := make(map[string]DirEntry, 8192)
 	fileMap := make(map[string]FileEntry, 512)
 	merged := &ScanResult{Root: "/"}
 
 	for _, tg := range targets {
 		if _, err := os.Stat(tg.path); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				merged.Errors++
+				if opts.OnProgress != nil {
+					opts.OnProgress(fmt.Sprintf("Warning: cannot access %s: %v", tg.path, err))
+				}
+			}
 			continue
 		}
 		if opts.OnProgress != nil {
 			opts.OnProgress(fmt.Sprintf("Scanning %s ...", tg.label))
 		}
-		part, err := ScanPath(tg.path, Options{
+		part, err := scanFn(tg.path, Options{
 			MinDirBytes:  opts.MinDirBytes,
 			MinFileBytes: opts.MinFileBytes,
 			Threads:      opts.Threads,
 			Excludes:     tg.excludes,
 		})
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				merged.Errors++
+				if opts.OnProgress != nil {
+					opts.OnProgress(fmt.Sprintf("Warning: failed to scan %s: %v", tg.path, err))
+				}
+			}
 			continue
 		}
 		merged.TotalPhys += part.TotalPhys
@@ -221,16 +271,6 @@ func ScanMacOS(opts SystemScanOptions) (*ScanResult, error) {
 		}
 	}
 
-	// Fix home root total_phys to include ~/Library
-	if hEntry, ok := dirMap[home]; ok {
-		if libEntry, ok2 := dirMap[filepath.Join(home, "Library")]; ok2 {
-			hEntry.Phys += libEntry.Phys
-			hEntry.App += libEntry.App
-			hEntry.Files += libEntry.Files
-			dirMap[home] = hEntry
-		}
-	}
-
 	merged.Dirs = make([]DirEntry, 0, len(dirMap))
 	for _, d := range dirMap {
 		merged.Dirs = append(merged.Dirs, d)
@@ -242,9 +282,7 @@ func ScanMacOS(opts SystemScanOptions) (*ScanResult, error) {
 		merged.LargeFiles = append(merged.LargeFiles, f)
 	}
 	sort.Slice(merged.LargeFiles, func(i, j int) bool { return merged.LargeFiles[i].Phys > merged.LargeFiles[j].Phys })
-
-	merged.ElapsedMs = float64(time.Since(t0).Milliseconds())
-	return merged, nil
+	return merged
 }
 
 func expandHome(home, p string) string {

@@ -1,6 +1,6 @@
 # 03: 修复 MobileSync 大小写误判与构建产物 ID 跨轮稳定性
 
-Status: ready-for-agent
+Status: resolved
 
 ## 背景
 
@@ -12,3 +12,7 @@ Status: ready-for-agent
 1. 将 `engine.go:398` 修正为 `"mobilesync"`，并在内置规则中将 `~/Library/Application Support/MobileSync` 列为 **Redline**（iPhone/iPad 本地备份，请在 Finder/设备管理中清理）。
 2. 将构建产物 **Review Item** 的 `ID` 改为仅基于规范化相对路径的确定性哈希/标识（如 `artifact-<sha256前8位>-<proj>-<bn>`），彻底移除排名序号 `idx`。
 3. 补充单测验证 `MobileSync` 不会被标为卸载残留，且同一路径在排名变化前后生成完全一致的 `ID`。
+
+## Comments
+
+- 已将 `engine.go` 大小写比较修正为 `"mobilesync"`，在 `internal/rules/builtin/ide_browser.yaml` 增加 `redline-mobilesync` 红线规则，并将项目构建产物 ID 改为 `artifact-<sha256前8位>-<proj>-<bn>`；单测验证跨轮排名变化 ID 不漂移且 `MobileSync` 不被误判为残留。

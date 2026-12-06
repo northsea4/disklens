@@ -9,21 +9,27 @@ import (
 func TestIgnoreMatchAndWatchdog(t *testing.T) {
 	home := "/Users/alice"
 	cfg := DefaultConfig()
-	cfg.AddIgnore(IgnoreRule{
+	if err := cfg.AddIgnore(IgnoreRule{
 		Match:        "~/dev/MAMP/db",
 		Type:         MatchExact,
 		Reason:       "local db",
 		WarnAboveGB:  25,
 		WarnGrowthGB: 3,
-	})
-	cfg.AddIgnore(IgnoreRule{
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.AddIgnore(IgnoreRule{
 		Match: "~/dev/**/node_modules",
 		Type:  MatchGlob,
-	})
-	cfg.AddIgnore(IgnoreRule{
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.AddIgnore(IgnoreRule{
 		Match: "jetbrains-index",
 		Type:  MatchRuleID,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Exact match under threshold -> ignored without wake
 	r, wake := cfg.MatchIgnore(home, "~/dev/MAMP/db", "x", 20<<30, 1<<30)
@@ -54,5 +60,33 @@ func TestLoadCorruptConfigRefusesSilentOverwrite(t *testing.T) {
 	}
 	if _, err := Load(p); err == nil {
 		t.Fatalf("expected parse error on corrupted config.yaml")
+	}
+}
+
+func TestAddIgnoreTypeValidation(t *testing.T) {
+	cfg := DefaultConfig()
+
+	if err := cfg.AddIgnore(IgnoreRule{Match: "~/dev/**/dist"}); err != nil {
+		t.Fatalf("expected empty type with glob to auto-detect, got %v", err)
+	}
+	if cfg.Ignore[0].Type != MatchGlob {
+		t.Fatalf("expected auto-detected glob type, got %q", cfg.Ignore[0].Type)
+	}
+	if err := cfg.AddIgnore(IgnoreRule{Match: "~/dev/cache"}); err != nil {
+		t.Fatalf("expected empty type without glob to auto-detect exact, got %v", err)
+	}
+	if cfg.Ignore[1].Type != MatchExact {
+		t.Fatalf("expected auto-detected exact type, got %q", cfg.Ignore[1].Type)
+	}
+	for _, validType := range []string{MatchExact, MatchGlob, MatchRuleID} {
+		if err := cfg.AddIgnore(IgnoreRule{Match: "item-" + validType, Type: validType}); err != nil {
+			t.Fatalf("expected valid type %q to succeed, got %v", validType, err)
+		}
+	}
+	if err := cfg.AddIgnore(IgnoreRule{Match: "~/dev/.*", Type: "regex"}); err == nil {
+		t.Fatalf("expected invalid ignore type regex to fail")
+	}
+	if err := cfg.AddIgnore(IgnoreRule{Match: "   ", Type: MatchExact}); err == nil {
+		t.Fatalf("expected empty ignore match to fail")
 	}
 }
