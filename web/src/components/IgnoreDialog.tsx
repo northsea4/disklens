@@ -100,7 +100,7 @@ export function IgnoreDialog({ target, onClose, onSave }: IgnoreDialogProps) {
       <DialogContent>
         <form onSubmit={handleSubmit} className="space-y-3">
           <DialogHeader>
-            <DialogTitle>审核忽略与膨胀唤醒 (Review Ignore)</DialogTitle>
+            <DialogTitle>审核忽略与膨胀唤醒</DialogTitle>
             <DialogDescription>
               被忽略的条目仍会参与扫描并统计真实物理占用，收归「🙈 已忽略」视图随时可查。
             </DialogDescription>
@@ -154,7 +154,7 @@ export function IgnoreDialog({ target, onClose, onSave }: IgnoreDialogProps) {
 
           <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
             <div className="text-xs font-medium text-amber-300">
-              膨胀唤醒警戒线 (Bloat Watchdog，可选)
+              膨胀唤醒警戒线（可选）
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">

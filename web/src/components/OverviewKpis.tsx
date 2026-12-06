@@ -8,7 +8,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { formatBytes } from '@/lib/utils'
+import {
+  extractBackupSubdir,
+  findMatchingVolume,
+  formatBytes,
+  formatFsType,
+  isExfatLike,
+} from '@/lib/utils'
 import type { OverviewResponse } from '@/types/api'
 
 const TWO_GIB = 2 * 1024 ** 3
@@ -41,23 +47,34 @@ export function OverviewKpis({
   const projectedPct = totalBytes > 0 ? Math.max(0, ((usedBytes - plannedTotal) / totalBytes) * 100) : usedPct
 
   const volumes = overview?.external_volumes ?? []
-  const selectedVol = volumes.find((v) => v.path === backupRoot)
-  const isExfat =
-    selectedVol != null &&
-    ['exfat', 'msdos', 'fat32', 'vfat'].includes(selectedVol.fs_type.toLowerCase())
+  const selectedVol = findMatchingVolume(volumes, backupRoot)
+  const subdir = selectedVol ? extractBackupSubdir(selectedVol.path, backupRoot) : ''
+  const isExfat = isExfatLike(selectedVol?.fs_type)
   const backupInsufficient =
     backupBytes > 0 && selectedVol != null && backupBytes + TWO_GIB > selectedVol.free_bytes
   const backupMissingVol = backupBytes > 0 && !selectedVol
 
+  const selectValue = selectedVol ? selectedVol.path : backupRoot || '__none__'
+
+  const handleVolumeSelect = (val: string) => {
+    if (val === '__none__') {
+      onBackupRootChange('')
+      return
+    }
+    const cleanVol = val.replace(/\/+$/, '')
+    const cleanSub = subdir.trim().replace(/^\/+|\/+$/g, '')
+    onBackupRootChange(cleanSub ? `${cleanVol}/${cleanSub}` : cleanVol)
+  }
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+    <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5">
       {/* SSD Capacity */}
       <Card className="bg-zinc-900/80">
-        <CardContent className="p-4 space-y-2.5">
+        <CardContent className="px-3.5 py-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-medium text-zinc-400">
               <HardDrive className="h-4 w-4 text-sky-400" />
-              <span>内置 SSD 空间 ({root?.fs_type || 'apfs'})</span>
+              <span>内置 SSD 空间 ({formatFsType(root?.fs_type)})</span>
             </div>
             <Badge variant={usedPct >= 88 ? 'danger' : usedPct >= 75 ? 'warning' : 'safe'}>
               已用 {usedPct.toFixed(1)}%
@@ -95,7 +112,7 @@ export function OverviewKpis({
 
       {/* Planned Release Breakdown */}
       <Card className="bg-zinc-900/80">
-        <CardContent className="p-4 space-y-2.5">
+        <CardContent className="px-3.5 py-3 space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-400">本轮计划预计释放</span>
             <span className="text-lg font-bold text-emerald-400 tabular-nums">
@@ -141,20 +158,17 @@ export function OverviewKpis({
       </Card>
 
       {/* External Cold Backup Target */}
-      <Card className="bg-zinc-900/80">
-        <CardContent className="p-4 space-y-2.5">
+      <Card id="kpi-backup-card" className="bg-zinc-900/80">
+        <CardContent className="px-3.5 py-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-400">外置冷备目标卷 (Cold Backup)</span>
+            <span className="text-xs font-medium text-zinc-400">外置冷备目标卷</span>
             {selectedVol && (
               <Badge variant={isExfat ? 'info' : 'outline'}>
-                {selectedVol.fs_type.toUpperCase()} · 余 {formatBytes(selectedVol.free_bytes)}
+                {formatFsType(selectedVol.fs_type)} · 余 {formatBytes(selectedVol.free_bytes)}
               </Badge>
             )}
           </div>
-          <Select
-            value={backupRoot || '__none__'}
-            onValueChange={(val) => onBackupRootChange(val === '__none__' ? '' : val)}
-          >
+          <Select value={selectValue} onValueChange={handleVolumeSelect}>
             <SelectTrigger>
               <SelectValue placeholder="选择外置磁盘 (/Volumes/*)..." />
             </SelectTrigger>
@@ -167,11 +181,16 @@ export function OverviewKpis({
               )}
               {volumes.map((v) => (
                 <SelectItem key={v.path} value={v.path}>
-                  {v.path} ({v.fs_type} · 可用 {formatBytes(v.free_bytes)})
+                  {v.path} ({formatFsType(v.fs_type)} · 可用 {formatBytes(v.free_bytes)})
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
+          {subdir && selectedVol && (
+            <div className="text-[11px] text-zinc-400 truncate">
+              归档子目录：<code className="font-mono text-zinc-200">{backupRoot}</code>
+            </div>
+          )}
           {backupMissingVol && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-950/50 px-2.5 py-1.5 text-[11px] text-rose-200 flex items-start gap-1.5">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400 mt-0.5" />

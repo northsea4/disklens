@@ -25,6 +25,7 @@ interface IgnoredTabProps {
   onRemoveIgnore: (match: string) => Promise<void>
   onAddScanExclude: (path: string) => Promise<void>
   onRemoveScanExclude: (path: string) => Promise<void>
+  onCopied?: (label: string, text?: string) => void
 }
 
 export function IgnoredTab({
@@ -38,6 +39,7 @@ export function IgnoredTab({
   onRemoveIgnore,
   onAddScanExclude,
   onRemoveScanExclude,
+  onCopied,
 }: IgnoredTabProps) {
   const [onlyWake, setOnlyWake] = useState(false)
   const [newExclude, setNewExclude] = useState('')
@@ -72,7 +74,7 @@ export function IgnoredTab({
         <div className="space-y-0.5">
           <div className="text-sm font-medium text-zinc-100 flex items-center gap-2">
             <EyeOff className="h-4 w-4 text-zinc-400" />
-            <span>审核忽略视图 (Review Ignore) — 仍统计真实物理占用</span>
+            <span>审核忽略视图 — 仍统计真实物理占用</span>
           </div>
           <div className="text-xs text-zinc-400">
             总计 {ignoredItems.length} 项被忽略，实际占用{' '}
@@ -111,6 +113,7 @@ export function IgnoredTab({
                 })
               }
               onRemoveIgnore={onRemoveIgnore}
+              onCopied={onCopied}
             />
           ))}
         </div>
@@ -119,7 +122,7 @@ export function IgnoredTab({
       {/* Configured Ignore Rules */}
       <Card>
         <CardHeader>
-          <CardTitle>已配置的 Review Ignore 规则 ({ignoreRules.length})</CardTitle>
+          <CardTitle>已配置的审核忽略规则 ({ignoreRules.length})</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2">
           {ignoreRules.length === 0 ? (
@@ -188,12 +191,12 @@ export function IgnoredTab({
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <ShieldOff className="h-4 w-4 text-zinc-400" />
-            <span>扫描跳过路径 (Scan Exclude — 不参与遍历统计)</span>
+            <span>扫描跳过路径（不参与遍历统计）</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
           <p className="text-xs text-zinc-400">
-            仅用于防止虚拟磁盘、云盘占位符触发下载或隐私隔离；日常不想清理但希望继续监控体积请使用上方的 Review Ignore。
+            仅用于防止虚拟磁盘、云盘占位符触发下载或隐私隔离；日常不想清理但希望继续监控体积请使用上方的审核忽略。
           </p>
           <form onSubmit={handleAddExclude} className="flex gap-2">
             <Input

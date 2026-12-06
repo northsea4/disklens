@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckSquare,
   Download,
@@ -10,20 +10,30 @@ import {
   Sparkles,
   Terminal,
   Wifi,
+  X,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ToastViewport, type ToastMessage } from '@/components/ui/toast'
 import { OverviewKpis } from '@/components/OverviewKpis'
 import { ReviewItemCard } from '@/components/ReviewItemCard'
+import { FloatingDock } from '@/components/FloatingDock'
+import { ExportPlanModal } from '@/components/ExportPlanModal'
 import { IgnoreDialog, type IgnoreTarget } from '@/components/IgnoreDialog'
 import { GrowthTrendTab } from '@/components/GrowthTrendTab'
 import { IgnoredTab } from '@/components/IgnoredTab'
 import { HandledTab } from '@/components/HandledTab'
-import { formatBytes, formatDateTime } from '@/lib/utils'
+import { cn, findMatchingVolume, formatBytes, formatDateTime } from '@/lib/utils'
 import type {
   ActionType,
   CleanupPlan,
@@ -32,6 +42,42 @@ import type {
   OverviewResponse,
   PlanEntry,
 } from '@/types/api'
+
+const DRAFT_STORAGE_KEY = 'disklens.review.draft.v1'
+
+interface LocalDraft {
+  snapshotId: string
+  savedAt: string
+  decisions: Record<string, ActionType>
+  backupRoot: string
+}
+
+function readLocalDraft(): LocalDraft | null {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<LocalDraft>
+    if (typeof parsed.snapshotId !== 'string' || !parsed.decisions || typeof parsed.decisions !== 'object') {
+      return null
+    }
+    return {
+      snapshotId: parsed.snapshotId,
+      savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : '',
+      decisions: parsed.decisions as Record<string, ActionType>,
+      backupRoot: typeof parsed.backupRoot === 'string' ? parsed.backupRoot : '',
+    }
+  } catch {
+    return null
+  }
+}
+
+function clearLocalDraft() {
+  try {
+    window.localStorage.removeItem(DRAFT_STORAGE_KEY)
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+}
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -68,13 +114,21 @@ export default function App() {
   const [savedBackupRoot, setSavedBackupRoot] = useState('')
   const [search, setSearch] = useState('')
   const [riskFilter, setRiskFilter] = useState<'all' | 'safe' | 'review' | 'backup' | 'redline'>('all')
+  const [categoryFilter, setCategoryFilter] = useState('all')
+  const [decisionFilter, setDecisionFilter] = useState<
+    'all' | 'selected' | 'trash' | 'backup_then_trash' | 'command' | 'keep'
+  >('all')
+  const [sortBy, setSortBy] = useState<'size_desc' | 'delta_desc' | 'mtime_asc' | 'risk_group'>('size_desc')
   const [activeTab, setActiveTab] = useState('pending')
   const [ignoreTarget, setIgnoreTarget] = useState<IgnoreTarget | null>(null)
+  const [exportOpen, setExportOpen] = useState(false)
+  const [isFilterStuck, setIsFilterStuck] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [configMutating, setConfigMutating] = useState(false)
   const [lastSavedAt, setLastSavedAt] = useState('')
   const [toasts, setToasts] = useState<ToastMessage[]>([])
+  const filterSentinelRef = useRef<HTMLDivElement | null>(null)
 
   const pushToast = useCallback((title: string, detail?: string, tone: ToastMessage['tone'] = 'success') => {
     const id = Date.now() + Math.floor(Math.random() * 1000)
@@ -124,6 +178,29 @@ export default function App() {
       }
       setBackupRoot(nextBackupRoot)
       setSavedBackupRoot(nextBackupRoot)
+
+      // Restore unsaved local draft only if it matches the exact snapshot and server plan timestamp
+      const draft = readLocalDraft()
+      const snapId = itResp.snapshot_id ?? ''
+      const serverSavedAt = planResp.updated_at ?? ''
+      if (draft && snapId && draft.snapshotId === snapId && draft.savedAt === serverSavedAt) {
+        const merged: Record<string, ActionType> = { ...nextDecisions }
+        let restoredChanges = 0
+        for (const item of itResp.items ?? []) {
+          if (item.risk === 'redline' || item.action_mode === 'redline') continue
+          const draftAct = draft.decisions[item.id]
+          if (draftAct && draftAct !== merged[item.id]) {
+            merged[item.id] = draftAct
+            restoredChanges++
+          }
+        }
+        const restoredBackup = draft.backupRoot !== nextBackupRoot ? draft.backupRoot : nextBackupRoot
+        if (restoredChanges > 0 || restoredBackup !== nextBackupRoot) {
+          setDecisions(merged)
+          setBackupRoot(restoredBackup)
+          pushToast('已恢复上次未保存草稿', `保留了 ${restoredChanges} 项本地勾选记录`, 'info')
+        }
+      }
     } catch (err) {
       pushToast('加载失败', err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -190,14 +267,45 @@ export default function App() {
   }, [allItems, backupRoot, decisions, savedBackupRoot, savedDecisions])
 
   useEffect(() => {
-    if (!isDirty) return
+    if (!isDirty) {
+      clearLocalDraft()
+      return
+    }
+    const snapId = itemsData?.snapshot_id ?? ''
+    if (snapId) {
+      try {
+        const payload: LocalDraft = {
+          snapshotId: snapId,
+          savedAt: lastSavedAt,
+          decisions,
+          backupRoot,
+        }
+        window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(payload))
+      } catch {
+        // Ignore storage errors
+      }
+    }
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault()
       e.returnValue = ''
     }
     window.addEventListener('beforeunload', onBeforeUnload)
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [isDirty])
+  }, [backupRoot, decisions, isDirty, itemsData?.snapshot_id, lastSavedAt])
+
+  useEffect(() => {
+    const updateStuck = () => {
+      const el = filterSentinelRef.current
+      if (!el || activeTab !== 'pending') {
+        setIsFilterStuck(false)
+        return
+      }
+      setIsFilterStuck(el.getBoundingClientRect().top < 56)
+    }
+    updateStuck()
+    window.addEventListener('scroll', updateStuck, { passive: true })
+    return () => window.removeEventListener('scroll', updateStuck)
+  }, [activeTab])
 
   // Partition into Pending (including woken-up ignored items sorted to top) and Ignored (all ignored items, sorted by phys_bytes)
   const { pendingItems, ignoredItems } = useMemo(() => {
@@ -222,10 +330,37 @@ export default function App() {
     return { pendingItems: pending, ignoredItems: ignored }
   }, [allItems])
 
+  const riskCounts = useMemo(() => {
+    const counts = { all: pendingItems.length, safe: 0, review: 0, backup: 0, redline: 0 }
+    for (const it of pendingItems) {
+      if (it.risk === 'safe') counts.safe++
+      else if (it.risk === 'review') counts.review++
+      else if (it.risk === 'backup') counts.backup++
+      else if (it.risk === 'redline') counts.redline++
+    }
+    return counts
+  }, [pendingItems])
+
+  const categoryEntries = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const it of pendingItems) {
+      const cat = it.category?.trim()
+      if (!cat) continue
+      map.set(cat, (map.get(cat) ?? 0) + 1)
+    }
+    return [...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
+  }, [pendingItems])
+
   const filteredPending = useMemo(() => {
     const q = search.trim().toLowerCase()
-    return pendingItems.filter((it) => {
+    const list = pendingItems.filter((it) => {
       if (riskFilter !== 'all' && it.risk !== riskFilter) return false
+      if (categoryFilter !== 'all' && it.category !== categoryFilter) return false
+      const dec = decisions[it.id] ?? 'keep'
+      if (decisionFilter === 'selected' && dec === 'keep') return false
+      if (decisionFilter !== 'all' && decisionFilter !== 'selected' && dec !== decisionFilter) {
+        return false
+      }
       if (!q) return true
       return (
         it.title.toLowerCase().includes(q) ||
@@ -235,28 +370,57 @@ export default function App() {
         it.explain.toLowerCase().includes(q)
       )
     })
-  }, [pendingItems, riskFilter, search])
 
-  const { trashBytes, backupBytes, commandBytes, selectedCount } = useMemo(() => {
+    const riskOrder: Record<string, number> = { safe: 0, review: 1, backup: 2, redline: 3 }
+    return [...list].sort((a, b) => {
+      if (sortBy === 'size_desc') {
+        const aw = a.wake_reason ? 1 : 0
+        const bw = b.wake_reason ? 1 : 0
+        if (aw !== bw) return bw - aw
+        return b.phys_bytes - a.phys_bytes
+      }
+      if (sortBy === 'delta_desc') {
+        return b.delta_bytes - a.delta_bytes || b.phys_bytes - a.phys_bytes
+      }
+      if (sortBy === 'mtime_asc') {
+        const am = a.mtime || '9999-99-99'
+        const bm = b.mtime || '9999-99-99'
+        return am.localeCompare(bm) || b.phys_bytes - a.phys_bytes
+      }
+      return (riskOrder[a.risk] ?? 9) - (riskOrder[b.risk] ?? 9) || b.phys_bytes - a.phys_bytes
+    })
+  }, [categoryFilter, decisionFilter, decisions, pendingItems, riskFilter, search, sortBy])
+
+  const { trashBytes, backupBytes, commandBytes, trashCount, backupCount, commandCount, selectedCount } = useMemo(() => {
     let tb = 0
     let bb = 0
     let cb = 0
-    let cnt = 0
+    let tc = 0
+    let bc = 0
+    let cc = 0
     for (const it of allItems) {
       if (it.handled) continue
       const act = decisions[it.id] ?? 'keep'
       if (act === 'trash') {
         tb += it.phys_bytes
-        cnt++
+        tc++
       } else if (act === 'backup_then_trash') {
         bb += it.phys_bytes
-        cnt++
+        bc++
       } else if (act === 'command') {
         cb += it.phys_bytes
-        cnt++
+        cc++
       }
     }
-    return { trashBytes: tb, backupBytes: bb, commandBytes: cb, selectedCount: cnt }
+    return {
+      trashBytes: tb,
+      backupBytes: bb,
+      commandBytes: cb,
+      trashCount: tc,
+      backupCount: bc,
+      commandCount: cc,
+      selectedCount: tc + bc + cc,
+    }
   }, [allItems, decisions])
 
   const buildPlanPayload = useCallback((): CleanupPlan => {
@@ -296,27 +460,30 @@ export default function App() {
   }
 
   const handleSelectSafeLowCost = () => {
-    const targetIds: string[] = []
+    const updates: Array<[string, ActionType]> = []
     for (const it of pendingItems) {
       if (
         !it.ignored &&
         it.risk === 'safe' &&
-        (it.re_download_cost === 'zero' || it.re_download_cost === 'low') &&
-        it.action_mode === 'trash'
+        (it.re_download_cost === 'zero' || it.re_download_cost === 'low')
       ) {
-        targetIds.push(it.id)
+        if (it.action_mode === 'trash') {
+          updates.push([it.id, 'trash'])
+        } else if (it.action_mode === 'cli_direct') {
+          updates.push([it.id, 'command'])
+        }
       }
     }
-    if (targetIds.length > 0) {
+    if (updates.length > 0) {
       setDecisions((prev) => {
         const next = { ...prev }
-        for (const id of targetIds) {
-          next[id] = 'trash'
+        for (const [id, act] of updates) {
+          next[id] = act
         }
         return next
       })
     }
-    pushToast('已选中安全可重建项', `共勾选 ${targetIds.length} 项零/低重下成本安全清理项`, 'info')
+    pushToast('已选中安全可重建项', `共勾选 ${updates.length} 项零/低重下成本安全清理项`, 'info')
   }
 
   const handleResetAll = () => {
@@ -325,6 +492,7 @@ export default function App() {
       next[it.id] = 'keep'
     }
     setDecisions(next)
+    clearLocalDraft()
     pushToast('已重置全部决策为「保留」', undefined, 'info')
   }
 
@@ -343,8 +511,9 @@ export default function App() {
       }
       setSavedDecisions(nextSavedMap)
       setSavedBackupRoot(backupRoot)
+      clearLocalDraft()
 
-      const selectedVol = (overview?.external_volumes ?? []).find((v) => v.path === backupRoot)
+      const selectedVol = findMatchingVolume(overview?.external_volumes ?? [], backupRoot)
       const twoGiB = 2 * 1024 ** 3
       if (backupBytes > 0 && (!selectedVol || backupBytes + twoGiB > selectedVol.free_bytes)) {
         pushToast(
@@ -389,7 +558,7 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify(rule),
       })
-      pushToast('已保存 Review Ignore 规则', rule.match)
+      pushToast('已保存审核忽略规则', rule.match)
       await refreshMetaPreservingDraft()
     } catch (err) {
       pushToast('保存忽略规则失败', err instanceof Error ? err.message : String(err), 'error')
@@ -445,11 +614,24 @@ export default function App() {
     }
   }
 
+  const handleCopied = useCallback(
+    (label: string, text?: string) => {
+      pushToast(`已复制${label}`, text, 'info')
+    },
+    [pushToast],
+  )
+
+  const projectedFree = (overview?.root_disk.free_bytes ?? 0) + trashBytes + backupBytes + commandBytes
+  const exportPlanSnapshot = useMemo(
+    () => (exportOpen ? buildPlanPayload() : null),
+    [buildPlanPayload, exportOpen],
+  )
+
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 pb-24 md:pb-10">
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 pb-24">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur-md">
-        <div className="mx-auto max-w-7xl px-3 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2">
+      <header className="sticky top-0 z-30 h-14 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur-md flex items-center">
+        <div className="mx-auto w-full max-w-7xl px-3 sm:px-6 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="h-8 w-8 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400 font-bold text-sm">
               DL
@@ -459,7 +641,7 @@ export default function App() {
                 <h1 className="text-base font-bold tracking-tight text-white">disklens</h1>
                 <Badge variant="safe" className="hidden sm:inline-flex">
                   <ShieldCheck className="h-3 w-3" />
-                  <span>仅审核保存计划 · 无删权</span>
+                  <span>仅审核保存计划 · 无删除权限</span>
                 </Badge>
                 {overview?.lan_mode && (
                   <Badge variant="info">
@@ -489,6 +671,7 @@ export default function App() {
                 if (isDirty && !window.confirm('当前有未保存的清理决策，刷新将重新读取电脑上已保存的计划并丢弃未保存修改，确定刷新吗？')) {
                   return
                 }
+                clearLocalDraft()
                 void loadAll()
               }}
               disabled={loading || saving}
@@ -500,7 +683,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-3 sm:px-6 py-4 space-y-4">
+      <main className="mx-auto max-w-7xl px-3 sm:px-6 py-3 space-y-3">
         <OverviewKpis
           overview={overview}
           backupRoot={backupRoot}
@@ -512,7 +695,7 @@ export default function App() {
 
         {itemsData?.needs_scan && (
           <Card className="border-amber-500/40 bg-amber-950/20">
-            <CardContent className="p-4 text-sm text-amber-200 flex items-center gap-2">
+            <CardContent className="p-3 text-xs text-amber-200 flex items-center gap-2">
               <Terminal className="h-4 w-4 shrink-0 text-amber-400" />
               <span>
                 尚未检测到本地磁盘快照。请先在 Mac 终端运行 <code className="font-mono bg-black/40 px-1.5 py-0.5 rounded">disklens scan</code>，再点击右上角「刷新状态」。
@@ -522,29 +705,39 @@ export default function App() {
         )}
 
         {/* Action Toolbar */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" size="sm" variant="secondary" onClick={handleSelectSafeLowCost}>
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 rounded-xl border border-zinc-800/80 bg-zinc-900/50 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={handleSelectSafeLowCost}
+              className="border-emerald-500/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 hover:text-emerald-200"
+            >
               <CheckSquare className="h-3.5 w-3.5 text-emerald-400" />
-              <span>选中零/低重下成本安全项</span>
+              <span>一键选中安全可重建项</span>
             </Button>
             <Button type="button" size="sm" variant="outline" onClick={handleResetAll}>
               <RotateCcw className="h-3.5 w-3.5" />
               <span>全部重置</span>
             </Button>
-            <Button type="button" size="sm" variant="outline" onClick={handleExportJSON}>
+            <Button type="button" size="sm" variant="outline" onClick={() => setExportOpen(true)}>
               <Download className="h-3.5 w-3.5" />
-              <span>导出 JSON</span>
+              <span>导出 / 预览 JSON</span>
             </Button>
           </div>
 
           <div className="hidden md:flex items-center gap-2">
             {isDirty && <Badge variant="warning">有未保存修改</Badge>}
             <span className="text-xs text-zinc-400 tabular-nums">
-              已选 {selectedCount} 项 ({formatBytes(trashBytes + backupBytes + commandBytes)})
+              已选 <strong className="text-zinc-200 font-semibold">{selectedCount}</strong> 项 (
+              <strong className="text-emerald-300 font-semibold">
+                {formatBytes(trashBytes + backupBytes + commandBytes)}
+              </strong>
+              )
             </span>
-            <Button type="button" onClick={() => void handleSavePlan()} disabled={saving || loading}>
-              <Save className="h-4 w-4" />
+            <Button type="button" size="sm" onClick={() => void handleSavePlan()} disabled={saving || loading}>
+              <Save className="h-3.5 w-3.5" />
               <span>{saving ? '保存中...' : '直接保存到电脑'}</span>
             </Button>
           </div>
@@ -575,53 +768,165 @@ export default function App() {
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="pending" className="space-y-3">
-            {/* Search & Risk Filter */}
-            <div className="flex flex-col sm:flex-row gap-2">
-              <div className="relative flex-1">
-                <Search className="h-4 w-4 text-zinc-500 absolute left-3 top-2.5" />
-                <Input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="搜索路径、标题、Finder 中文名或解释..."
-                  className="pl-9"
-                />
-              </div>
-              <div className="flex flex-wrap gap-1">
+          <TabsContent value="pending" className="mt-2">
+            {/* Sticky Filter & Sort Bar */}
+            <div ref={filterSentinelRef} className="h-0" aria-hidden="true" />
+            <div
+              className={cn(
+                'sticky top-14 z-20 -mx-2.5 px-2.5 space-y-1.5 mb-2 transition-all',
+                isFilterStuck
+                  ? 'py-2 rounded-b-xl border border-t-0 border-zinc-800/90 bg-zinc-950/92 backdrop-blur-md shadow-[0_10px_26px_rgba(0,0,0,0.48)]'
+                  : 'py-1 border border-transparent bg-transparent',
+              )}
+            >
+              {/* Risk Pills with Live Counts */}
+              <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
-                    { id: 'all', label: '全部' },
-                    { id: 'safe', label: '安全' },
-                    { id: 'review', label: '需审核' },
-                    { id: 'backup', label: '建议冷备' },
-                    { id: 'redline', label: '红线' },
+                    { id: 'all', label: '全部待审', dot: '', count: riskCounts.all },
+                    { id: 'safe', label: '安全可重建', dot: 'bg-emerald-400', count: riskCounts.safe },
+                    { id: 'review', label: '需审核', dot: 'bg-amber-400', count: riskCounts.review },
+                    { id: 'backup', label: '建议冷备', dot: 'bg-violet-400', count: riskCounts.backup },
+                    { id: 'redline', label: '红线保护', dot: 'bg-rose-400', count: riskCounts.redline },
                   ] as const
                 ).map((f) => (
                   <button
                     key={f.id}
                     type="button"
                     onClick={() => setRiskFilter(f.id)}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
+                    className={cn(
+                      'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer transition-colors',
                       riskFilter === f.id
-                        ? 'border-sky-500 bg-sky-500/20 text-sky-200'
-                        : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                    }`}
+                        ? 'border-sky-500 bg-sky-500/20 text-sky-200 font-semibold'
+                        : 'border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200',
+                    )}
                   >
-                    {f.label}
+                    {f.dot && <span className={cn('h-1.5 w-1.5 rounded-full', f.dot)} />}
+                    <span>{f.label}</span>
+                    <span className="rounded-full bg-white/10 px-1.5 py-0 text-[10.5px] tabular-nums">
+                      {f.count}
+                    </span>
                   </button>
                 ))}
+              </div>
+
+              {/* Search + Custom Radix Dropdowns */}
+              <div className="flex flex-col lg:flex-row gap-2">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="h-3.5 w-3.5 text-zinc-500 absolute left-2.5 top-[9px] pointer-events-none" />
+                  <Input
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="搜索路径、标题、分类、Finder 中文名或解释..."
+                    className="pl-8 pr-7 h-8 text-xs"
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      onClick={() => setSearch('')}
+                      aria-label="清空搜索"
+                      className="absolute right-1.5 top-1 h-6 w-6 rounded-md flex items-center justify-center text-zinc-400 hover:bg-zinc-800 hover:text-white cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 lg:flex lg:items-center gap-2 shrink-0">
+                  <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+                    <SelectTrigger
+                      className={cn(
+                        'h-8 text-xs lg:w-40',
+                        categoryFilter !== 'all' && 'border-sky-500/60 bg-sky-500/10 text-sky-100',
+                      )}
+                    >
+                      <SelectValue placeholder="全部分类" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">全部分类 ({categoryEntries.length})</SelectItem>
+                      {categoryEntries.map(([cat, cnt]) => (
+                        <SelectItem key={cat} value={cat}>
+                          {cat} ({cnt})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+
+                  <Select
+                    value={decisionFilter}
+                    onValueChange={(v) =>
+                      setDecisionFilter(
+                        v as 'all' | 'selected' | 'trash' | 'backup_then_trash' | 'command' | 'keep',
+                      )
+                    }
+                  >
+                    <SelectTrigger
+                      className={cn(
+                        'h-8 text-xs lg:w-32',
+                        decisionFilter !== 'all' && 'border-sky-500/60 bg-sky-500/10 text-sky-100',
+                      )}
+                    >
+                      <SelectValue placeholder="全部决策状态" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">全部决策状态</SelectItem>
+                      <SelectItem value="selected">仅看已选中清理</SelectItem>
+                      <SelectItem value="trash">仅看进废纸篓</SelectItem>
+                      <SelectItem value="backup_then_trash">仅看冷备后清</SelectItem>
+                      <SelectItem value="command">仅看 CLI 直清</SelectItem>
+                      <SelectItem value="keep">仅看保留</SelectItem>
+                    </SelectContent>
+                  </Select>
+
+                  <Select
+                    value={sortBy}
+                    onValueChange={(v) =>
+                      setSortBy(v as 'size_desc' | 'delta_desc' | 'mtime_asc' | 'risk_group')
+                    }
+                  >
+                    <SelectTrigger
+                      className={cn(
+                        'h-8 text-xs lg:w-40',
+                        sortBy !== 'size_desc' && 'border-sky-500/60 bg-sky-500/10 text-sky-100',
+                      )}
+                    >
+                      <SelectValue placeholder="排序方式" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="size_desc">排序：体积从大到小</SelectItem>
+                      <SelectItem value="delta_desc">排序：近期增长优先</SelectItem>
+                      <SelectItem value="mtime_asc">排序：最久未改优先</SelectItem>
+                      <SelectItem value="risk_group">排序：按风险分组</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
             </div>
 
             {filteredPending.length === 0 ? (
               <Card>
-                <CardContent className="p-8 text-center text-sm text-zinc-400 space-y-1">
+                <CardContent className="p-8 text-center text-sm text-zinc-400 space-y-2">
                   <Sparkles className="h-7 w-7 text-zinc-600 mx-auto" />
-                  <div>没有符合条件的待审项目。</div>
+                  <div>没有符合当前筛选条件的待审项目。</div>
+                  {(search || riskFilter !== 'all' || categoryFilter !== 'all' || decisionFilter !== 'all') && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setSearch('')
+                        setRiskFilter('all')
+                        setCategoryFilter('all')
+                        setDecisionFilter('all')
+                      }}
+                    >
+                      清空筛选条件
+                    </Button>
+                  )}
                 </CardContent>
               </Card>
             ) : (
-              <div className="space-y-3">
+              <div className="space-y-2">
                 {filteredPending.map((item) => (
                   <ReviewItemCard
                     key={item.id}
@@ -638,6 +943,7 @@ export default function App() {
                       })
                     }
                     onRemoveIgnore={handleRemoveIgnore}
+                    onCopied={handleCopied}
                   />
                 ))}
               </div>
@@ -655,6 +961,7 @@ export default function App() {
               onDecisionChange={handleDecisionChange}
               onOpenIgnore={(t) => setIgnoreTarget(t)}
               onRemoveIgnore={handleRemoveIgnore}
+              onCopied={handleCopied}
             />
           </TabsContent>
 
@@ -670,18 +977,19 @@ export default function App() {
               onRemoveIgnore={handleRemoveIgnore}
               onAddScanExclude={handleAddScanExclude}
               onRemoveScanExclude={handleRemoveScanExclude}
+              onCopied={handleCopied}
             />
           </TabsContent>
 
           <TabsContent value="handled">
-            <HandledTab history={itemsData?.history ?? []} />
+            <HandledTab history={itemsData?.history ?? []} onCopied={handleCopied} />
           </TabsContent>
         </Tabs>
 
         {/* Terminal Apply Reminder */}
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 px-4 py-3 text-xs text-zinc-400 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
-            安全边界：Web 看板与局域网模式仅支持保存草稿计划（<code className="font-mono text-zinc-200">plan.json</code>），不会删除任何本机文件。
+            安全边界：Web 看板与局域网模式仅支持保存草稿计划（<code className="font-mono text-zinc-200">plan.json</code>），无删除权限，不会修改本机文件。
           </div>
           <div className="font-mono text-zinc-200 shrink-0">
             终端执行：<span className="text-sky-300">disklens apply</span>（预览） /{' '}
@@ -690,22 +998,33 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Sticky Bottom Save Bar (<768px) */}
-      <div className="fixed bottom-0 inset-x-0 z-30 md:hidden border-t border-zinc-800 bg-zinc-950/95 backdrop-blur-md px-3 py-2.5 flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-            <span>已选 {selectedCount} 项预计释放</span>
-            {isDirty && <Badge variant="warning" className="px-1.5 py-0 text-[10px]">未保存</Badge>}
-          </div>
-          <div className="text-sm font-bold text-emerald-400 tabular-nums">
-            {formatBytes(trashBytes + backupBytes + commandBytes)}
-          </div>
-        </div>
-        <Button type="button" size="lg" onClick={() => void handleSavePlan()} disabled={saving || loading} className="shrink-0">
-          <Save className="h-4 w-4" />
-          <span>{saving ? '保存中...' : '保存计划到电脑'}</span>
-        </Button>
-      </div>
+      {/* Floating Dock Sticky Footer (All Viewports) */}
+      <FloatingDock
+        selectedCount={selectedCount}
+        trashCount={trashCount}
+        backupCount={backupCount}
+        commandCount={commandCount}
+        trashBytes={trashBytes}
+        backupBytes={backupBytes}
+        commandBytes={commandBytes}
+        projectedFree={projectedFree}
+        isDirty={isDirty}
+        saving={saving}
+        loading={loading}
+        volumes={overview?.external_volumes ?? []}
+        backupRoot={backupRoot}
+        onBackupRootChange={setBackupRoot}
+        onOpenExport={() => setExportOpen(true)}
+        onSavePlan={() => void handleSavePlan()}
+      />
+
+      <ExportPlanModal
+        open={exportOpen}
+        plan={exportPlanSnapshot}
+        onClose={() => setExportOpen(false)}
+        onDownload={handleExportJSON}
+        onCopied={(label) => pushToast(`已复制${label}`, undefined, 'info')}
+      />
 
       <IgnoreDialog
         target={ignoreTarget}

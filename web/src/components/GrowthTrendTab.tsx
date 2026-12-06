@@ -1,10 +1,10 @@
 import { useMemo, useState } from 'react'
-import { TrendingUp, EyeOff } from 'lucide-react'
+import { Copy, EyeOff, TrendingUp } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ReviewItemCard } from '@/components/ReviewItemCard'
-import { formatBytes, formatDateTime, formatDelta } from '@/lib/utils'
+import { copyToClipboard, formatBytes, formatDateTime, formatDelta } from '@/lib/utils'
 import type { ActionType, GrowthDir, IgnoreRule, ReviewItem, SnapshotMeta } from '@/types/api'
 
 interface GrowthTrendTabProps {
@@ -17,6 +17,7 @@ interface GrowthTrendTabProps {
   onDecisionChange: (id: string, action: ActionType) => void
   onOpenIgnore: (item: { title: string; path: string; ruleId?: string; existingRule?: IgnoreRule }) => void
   onRemoveIgnore?: (rule: string) => void
+  onCopied?: (label: string, text?: string) => void
 }
 
 export function GrowthTrendTab({
@@ -29,6 +30,7 @@ export function GrowthTrendTab({
   onDecisionChange,
   onOpenIgnore,
   onRemoveIgnore,
+  onCopied,
 }: GrowthTrendTabProps) {
   const [mode, setMode] = useState<'items' | 'dirs'>('items')
 
@@ -37,7 +39,7 @@ export function GrowthTrendTab({
   const sortedItemsByGrowth = useMemo(
     () =>
       [...items]
-        .filter((it) => !it.handled)
+        .filter((it) => !it.handled && it.delta_bytes > 0)
         .sort((a, b) => b.delta_bytes - a.delta_bytes || b.phys_bytes - a.phys_bytes),
     [items],
   )
@@ -131,7 +133,7 @@ export function GrowthTrendTab({
           </button>
         </div>
         <span className="text-xs text-zinc-400">
-          基于最新快照与前一份快照的物理占用差值 (Growth Delta) 排序
+          基于最新快照与前一份快照的物理占用增量排序
         </span>
       </div>
 
@@ -140,7 +142,7 @@ export function GrowthTrendTab({
           {sortedItemsByGrowth.length === 0 ? (
             <Card>
               <CardContent className="p-6 text-center text-sm text-zinc-400">
-                暂无待审增长记录。执行多次 <code className="font-mono text-zinc-200">disklens scan</code> 后可对比增长差值。
+                当前暂无发生体积增长的待审项。执行多次 <code className="font-mono text-zinc-200">disklens scan</code> 后可对比增长差值。
               </CardContent>
             </Card>
           ) : (
@@ -160,6 +162,7 @@ export function GrowthTrendTab({
                   })
                 }
                 onRemoveIgnore={onRemoveIgnore}
+                onCopied={onCopied}
               />
             ))
           )}
@@ -169,7 +172,7 @@ export function GrowthTrendTab({
           <CardContent className="p-0 divide-y divide-zinc-800/80">
             {growthDirs.length === 0 ? (
               <div className="p-6 text-center text-sm text-zinc-400">
-                当前仅有一份快照或尚未检测到明显增长目录。至少执行两次 <code className="font-mono">disklens scan</code> 后即可追踪 Growth Delta。
+                当前仅有一份快照或尚未检测到明显增长目录。至少执行两次 <code className="font-mono">disklens scan</code> 后即可追踪目录增长。
               </div>
             ) : (
               growthDirs.map((d) => (
@@ -178,7 +181,19 @@ export function GrowthTrendTab({
                   className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-zinc-900/60"
                 >
                   <div className="min-w-0 space-y-1">
-                    <div className="font-mono text-xs text-zinc-100 break-all">{d.path}</div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-xs text-[#8ab4f8] break-all">{d.path}</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (await copyToClipboard(d.path)) onCopied?.('路径', d.path)
+                        }}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] bg-zinc-800/70 text-zinc-400 hover:bg-sky-500/15 hover:text-sky-200 cursor-pointer shrink-0"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>复制路径</span>
+                      </button>
+                    </div>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
                       <span>总占用 {formatBytes(d.phys_bytes)}</span>
                       <span>· {d.files.toLocaleString()} 文件</span>
