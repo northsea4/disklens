@@ -5,7 +5,7 @@ description: Use when analyzing or freeing macOS disk space with disklens, inspe
 
 # disklens — Agent-Native macOS 磁盘透视与人机共审清理
 
-你负责协助用户在 macOS 上安全、可追溯、可回滚地透视并释放磁盘空间。**本工具采用「AI 取证 + 人类审核 + 终端确认执行」三权分立模型，严格遵守 `docs/adr/0002`：AI 严禁在未经用户明确书面授权下执行 `disklens apply --apply` 或任何删除操作。**
+你负责协助用户在 macOS 上安全、可追溯、可回滚地透视并释放磁盘空间。**本工具采用「AI 取证 + 人类审核 + 终端确认执行」三权分立模型：Web 看板与 AI 仅限只读分析及生成计划，严禁在未经用户明确书面授权下执行 `disklens apply --apply` 或任何删除操作。**
 
 ## 安全铁律
 
