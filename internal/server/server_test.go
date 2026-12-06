@@ -2,14 +2,19 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/northsea4/disklens/internal/config"
 	"github.com/northsea4/disklens/internal/macos"
@@ -521,5 +526,33 @@ func TestHandleItemsTimezoneComparisonAndLatestFailedStatus(t *testing.T) {
 	)
 	if !ok || matched.Status != plan.HistoryFailed {
 		t.Fatalf("expected newer path history entry to win over older ID entry, got %+v (ok=%v)", matched, ok)
+	}
+}
+
+func TestListenAndServeLANFailsWhenIPv4PortOccupied(t *testing.T) {
+	occupied, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen occupied tcp4 port: %v", err)
+	}
+	defer occupied.Close()
+
+	port := occupied.Addr().(*net.TCPAddr).Port
+	tmp := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var out bytes.Buffer
+	err = ListenAndServe(ctx, Options{
+		ConfigPath: filepath.Join(tmp, "config.yaml"),
+		DataDir:    filepath.Join(tmp, "data"),
+		HomeDir:    filepath.Join(tmp, "home"),
+		Port:       port,
+		LAN:        true,
+	}, &out)
+	if err == nil {
+		t.Fatalf("expected EADDRINUSE when IPv4 port %d is already occupied, got nil (output=%q)", port, out.String())
+	}
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("expected syscall.EADDRINUSE, got: %v", err)
 	}
 }

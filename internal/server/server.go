@@ -241,7 +241,9 @@ func ListenAndServe(ctx context.Context, opts Options, out io.Writer) error {
 	}
 	addr := fmt.Sprintf("%s:%d", bindHost, opts.Port)
 
-	ln, err := net.Listen("tcp", addr)
+	// Force IPv4 listen so macOS reports EADDRINUSE instead of silently binding IPv6
+	// alongside an existing IPv4 listener on the same port.
+	ln, err := net.Listen("tcp4", addr)
 	if err != nil {
 		return fmt.Errorf("监听端口 %s 失败: %w", addr, err)
 	}
