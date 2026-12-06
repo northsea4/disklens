@@ -1,5 +1,7 @@
 ## Agent skills
 
+- **Git 提交使用中文**：采用 Conventional Commits 格式（如 `feat(scope): 中文说明`），提交信息统一使用中文。
+
 ### Issue tracker
 
 本仓库使用 `.scratch/<feature>/` 下的本地 Markdown 文件跟踪需求与 Issue。详见 `docs/agents/issue-tracker.md`。
