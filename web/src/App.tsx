@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckSquare,
-  Download,
   RefreshCw,
   RotateCcw,
-  Save,
   Search,
   ShieldCheck,
   Sparkles,
@@ -15,6 +13,14 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -122,6 +128,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('pending')
   const [ignoreTarget, setIgnoreTarget] = useState<IgnoreTarget | null>(null)
   const [exportOpen, setExportOpen] = useState(false)
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
   const [isFilterStuck, setIsFilterStuck] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -523,14 +530,14 @@ export default function App() {
     pushToast('已选中安全可重建项', `共勾选 ${updates.length} 项零/低重下成本安全清理项`, 'info')
   }
 
-  const handleResetAll = () => {
+  const handleConfirmClearSelected = () => {
     const next: Record<string, ActionType> = {}
     for (const it of allItems) {
       next[it.id] = 'keep'
     }
     setDecisions(next)
-    clearLocalDraft()
-    pushToast('已重置全部决策为「保留」', undefined, 'info')
+    setClearConfirmOpen(false)
+    pushToast('已清空全部已选项', '所有待审清理项均已改回「保留」', 'info')
   }
 
   const handleSavePlan = async () => {
@@ -764,45 +771,6 @@ export default function App() {
           </Card>
         )}
 
-        {/* Action Toolbar */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 rounded-xl border border-zinc-800/80 bg-zinc-900/50 px-3 py-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              onClick={handleSelectSafeLowCost}
-              className="border-emerald-500/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 hover:text-emerald-200"
-            >
-              <CheckSquare className="h-3.5 w-3.5 text-emerald-400" />
-              <span>一键选中安全可重建项</span>
-            </Button>
-            <Button type="button" size="sm" variant="outline" onClick={handleResetAll}>
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>全部重置</span>
-            </Button>
-            <Button type="button" size="sm" variant="outline" onClick={() => setExportOpen(true)}>
-              <Download className="h-3.5 w-3.5" />
-              <span>导出 / 预览 JSON</span>
-            </Button>
-          </div>
-
-          <div className="hidden md:flex items-center gap-2">
-            {isDirty && <Badge variant="warning">有未保存修改</Badge>}
-            <span className="text-xs text-zinc-400 tabular-nums">
-              已选 <strong className="text-zinc-200 font-semibold">{selectedCount}</strong> 项 (
-              <strong className="text-emerald-300 font-semibold">
-                {formatBytes(trashBytes + backupBytes + commandBytes)}
-              </strong>
-              )
-            </span>
-            <Button type="button" size="sm" onClick={() => void handleSavePlan()} disabled={saving || loading}>
-              <Save className="h-3.5 w-3.5" />
-              <span>{saving ? '保存中...' : '直接保存到电脑'}</span>
-            </Button>
-          </div>
-        </div>
-
         {/* Multi-Round Review Tabs */}
         <Tabs value={activeTab} onValueChange={setActiveTab}>
           <TabsList>
@@ -839,35 +807,64 @@ export default function App() {
                   : 'py-1 border border-transparent bg-transparent',
               )}
             >
-              {/* Risk Pills with Live Counts */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    { id: 'all', label: '全部待审', dot: '', count: riskCounts.all },
-                    { id: 'safe', label: '安全可重建', dot: 'bg-emerald-400', count: riskCounts.safe },
-                    { id: 'review', label: '需审核', dot: 'bg-amber-400', count: riskCounts.review },
-                    { id: 'backup', label: '建议冷备', dot: 'bg-violet-400', count: riskCounts.backup },
-                    { id: 'redline', label: '红线保护', dot: 'bg-rose-400', count: riskCounts.redline },
-                  ] as const
-                ).map((f) => (
-                  <button
-                    key={f.id}
+              {/* Risk Pills with Live Counts + Sticky Batch Actions */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'all', label: '全部待审', dot: '', count: riskCounts.all },
+                      { id: 'safe', label: '安全可重建', dot: 'bg-emerald-400', count: riskCounts.safe },
+                      { id: 'review', label: '需审核', dot: 'bg-amber-400', count: riskCounts.review },
+                      { id: 'backup', label: '建议冷备', dot: 'bg-violet-400', count: riskCounts.backup },
+                      { id: 'redline', label: '红线保护', dot: 'bg-rose-400', count: riskCounts.redline },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setRiskFilter(f.id)}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer transition-colors',
+                        riskFilter === f.id
+                          ? 'border-sky-500 bg-sky-500/20 text-sky-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200',
+                      )}
+                    >
+                      {f.dot && <span className={cn('h-1.5 w-1.5 rounded-full', f.dot)} />}
+                      <span>{f.label}</span>
+                      <span className="rounded-full bg-white/10 px-1.5 py-0 text-[10.5px] tabular-nums">
+                        {f.count}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+                  <Button
                     type="button"
-                    onClick={() => setRiskFilter(f.id)}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer transition-colors',
-                      riskFilter === f.id
-                        ? 'border-sky-500 bg-sky-500/20 text-sky-200 font-semibold'
-                        : 'border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200',
-                    )}
+                    size="sm"
+                    variant="secondary"
+                    onClick={handleSelectSafeLowCost}
+                    className="h-7 px-2.5 border-emerald-500/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 hover:text-emerald-200"
                   >
-                    {f.dot && <span className={cn('h-1.5 w-1.5 rounded-full', f.dot)} />}
-                    <span>{f.label}</span>
-                    <span className="rounded-full bg-white/10 px-1.5 py-0 text-[10.5px] tabular-nums">
-                      {f.count}
+                    <CheckSquare className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>一键选中安全可重建项</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={selectedCount === 0}
+                    onClick={() => setClearConfirmOpen(true)}
+                    title="将当前所有已选清理项改回「保留」"
+                    className="h-7 px-2.5 border-zinc-700/90 bg-zinc-900/80 text-zinc-300 hover:border-rose-500/45 hover:bg-rose-500/12 hover:text-rose-200 disabled:hover:border-zinc-700/90 disabled:hover:bg-zinc-900/80 disabled:hover:text-zinc-300"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span className="tabular-nums">
+                      {selectedCount > 0 ? `清空已选 (${selectedCount})` : '清空已选'}
                     </span>
-                  </button>
-                ))}
+                  </Button>
+                </div>
               </div>
 
               {/* Search + Custom Radix Dropdowns */}
@@ -1085,6 +1082,35 @@ export default function App() {
         onDownload={handleExportJSON}
         onCopied={(label) => pushToast(`已复制${label}`, undefined, 'info')}
       />
+
+      <Dialog open={clearConfirmOpen} onOpenChange={setClearConfirmOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>确认清空已选清理项？</DialogTitle>
+            <DialogDescription>
+              将把当前已选中的{' '}
+              <strong className="text-zinc-100 tabular-nums">{selectedCount} 项</strong>
+              （预计释放{' '}
+              <strong className="text-emerald-400 tabular-nums">
+                {formatBytes(trashBytes + backupBytes + commandBytes)}
+              </strong>
+              ）全部改回「保留」。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-400">
+            仅重置当前页面的清理勾选，不影响已忽略规则；点击「保存清理计划」前不会覆写电脑上的{' '}
+            <code className="font-mono text-zinc-200">plan.json</code>。
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setClearConfirmOpen(false)}>
+              取消
+            </Button>
+            <Button type="button" variant="destructive" onClick={handleConfirmClearSelected}>
+              确认清空已选
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <IgnoreDialog
         target={ignoreTarget}

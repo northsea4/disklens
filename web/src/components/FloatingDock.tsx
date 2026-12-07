@@ -311,10 +311,12 @@ export function FloatingDock({
               size="sm"
               variant="outline"
               onClick={onOpenExport}
-              className="hidden sm:inline-flex"
+              title="导出或预览清理计划 JSON"
+              aria-label="导出 JSON"
+              className="inline-flex"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>导出 JSON</span>
+              <span className="hidden sm:inline">导出 JSON</span>
             </Button>
 
             <Button
@@ -322,10 +324,17 @@ export function FloatingDock({
               size="sm"
               onClick={onSavePlan}
               disabled={saving || loading}
-              className="shrink-0 px-3.5"
+              title="将当前决策写入本机 plan.json，不会执行删除"
+              className={cn(
+                'relative shrink-0 px-3.5 border transition-all duration-200',
+                isDirty && !saving
+                  ? 'save-plan-btn-dirty font-semibold'
+                  : 'border-sky-400/35 bg-sky-500/12 text-sky-300 font-semibold shadow-none hover:bg-sky-500/22 hover:border-sky-400/55 hover:text-sky-100',
+              )}
             >
+              {isDirty && !saving && <span className="save-dirty-dot" aria-hidden="true" />}
               <Save className="h-3.5 w-3.5" />
-              <span>{saving ? '保存中...' : '直接保存到电脑'}</span>
+              <span>{saving ? '保存中...' : '保存清理计划'}</span>
             </Button>
           </div>
         </div>

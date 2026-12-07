@@ -75,7 +75,7 @@ disklens import-findings /tmp/disklens-findings.json
   2. 为重要/不确定项挂载外置盘选择「冷备后清」（exFAT 盘会自动采用 BSD `.tar` 无损打包）；
   3. 留意 **官方 CLI 直清（Direct CLI Purge）** 的「不进废纸篓」醒目警告；
   4. 对暂不清理但需持续监控的目录配置 **审核忽略（Review Ignore）** 与 **膨胀唤醒（Bloat Watchdog）** 阈值（也可在终端用 `disklens ignore add`）；
-  5. 点击「直接保存到电脑」写入 `plan.json`。
+  5. 点击「保存清理计划」写入 `plan.json`。
 - **完成判据**：用户确认已在看板保存 `plan.json`（或已通过导出获取计划 JSON）。
 
 ### 第 5 步：终端只读预演与显式确认执行
