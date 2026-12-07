@@ -331,9 +331,10 @@ export default function App() {
   }, [backupRoot, decisions, isDirty, itemsData?.snapshot_id, lastSavedAt, loading])
 
   useEffect(() => {
+    const mq = window.matchMedia('(min-width: 768px)')
     const updateStuck = () => {
       const el = filterSentinelRef.current
-      if (!el || activeTab !== 'pending') {
+      if (!el || activeTab !== 'pending' || !mq.matches) {
         setIsFilterStuck(false)
         return
       }
@@ -341,7 +342,11 @@ export default function App() {
     }
     updateStuck()
     window.addEventListener('scroll', updateStuck, { passive: true })
-    return () => window.removeEventListener('scroll', updateStuck)
+    window.addEventListener('resize', updateStuck, { passive: true })
+    return () => {
+      window.removeEventListener('scroll', updateStuck)
+      window.removeEventListener('resize', updateStuck)
+    }
   }, [activeTab])
 
   // Partition into Pending (including woken-up ignored items sorted to top) and Ignored (all ignored items, sorted by phys_bytes)
@@ -801,7 +806,7 @@ export default function App() {
             <div ref={filterSentinelRef} className="h-0" aria-hidden="true" />
             <div
               className={cn(
-                'sticky top-14 z-20 -mx-2.5 px-2.5 space-y-1.5 mb-2 transition-all',
+                'md:sticky md:top-14 z-20 -mx-2.5 px-2.5 space-y-1.5 mb-2 transition-all',
                 isFilterStuck
                   ? 'py-2 rounded-b-xl border border-t-0 border-zinc-800/90 bg-zinc-950/92 backdrop-blur-md shadow-[0_10px_26px_rgba(0,0,0,0.48)]'
                   : 'py-1 border border-transparent bg-transparent',
