@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/northsea4/disklens/internal/config"
+	"github.com/northsea4/disklens/internal/dossier"
 	"github.com/northsea4/disklens/internal/macos"
 	"github.com/northsea4/disklens/internal/plan"
 	"github.com/northsea4/disklens/internal/rules"
@@ -554,5 +555,329 @@ func TestListenAndServeLANFailsWhenIPv4PortOccupied(t *testing.T) {
 	}
 	if !errors.Is(err, syscall.EADDRINUSE) {
 		t.Fatalf("expected syscall.EADDRINUSE, got: %v", err)
+	}
+}
+
+func TestScanIncludeEndpointAndIgnoreList(t *testing.T) {
+	h, _, cfgPath, _, _ := setupTestServerEnv(t, false)
+
+	// GET /api/ignore includes scan_include as an empty JSON array
+	req := httptest.NewRequest(http.MethodGet, "/api/ignore", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ignore failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var ignoreResp struct {
+		Ignore      []config.IgnoreRule `json:"ignore"`
+		ScanExclude []string            `json:"scan_exclude"`
+		ScanInclude []string            `json:"scan_include"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ignoreResp); err != nil {
+		t.Fatalf("decode /api/ignore: %v", err)
+	}
+	if ignoreResp.ScanInclude == nil || len(ignoreResp.ScanInclude) != 0 {
+		t.Fatalf("expected empty non-nil scan_include in /api/ignore, got %#v", ignoreResp.ScanInclude)
+	}
+
+	// GET /api/scan-include returns empty list initially
+	req = httptest.NewRequest(http.MethodGet, "/api/scan-include", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/scan-include failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// POST /api/scan-include with empty path -> 400
+	req = httptest.NewRequest(http.MethodPost, "/api/scan-include", bytes.NewBufferString(`{"path":"   "}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty scan_include path, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// POST /api/scan-include normal add
+	req = httptest.NewRequest(http.MethodPost, "/api/scan-include", bytes.NewBufferString(`{"path":"/opt/data"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/scan-include failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var incResp struct {
+		ScanInclude []string `json:"scan_include"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &incResp); err != nil {
+		t.Fatalf("decode POST /api/scan-include: %v", err)
+	}
+	if len(incResp.ScanInclude) != 1 || incResp.ScanInclude[0] != "/opt/data" {
+		t.Fatalf("expected [/opt/data], got %#v", incResp.ScanInclude)
+	}
+
+	// GET /api/ignore reflects added scan_include
+	req = httptest.NewRequest(http.MethodGet, "/api/ignore", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ignore failed: %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ignoreResp); err != nil {
+		t.Fatalf("decode /api/ignore: %v", err)
+	}
+	if len(ignoreResp.ScanInclude) != 1 || ignoreResp.ScanInclude[0] != "/opt/data" {
+		t.Fatalf("expected /api/ignore scan_include=[/opt/data], got %#v", ignoreResp.ScanInclude)
+	}
+
+	// DELETE /api/scan-include with empty path -> 400
+	req = httptest.NewRequest(http.MethodDelete, "/api/scan-include", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing path on DELETE /api/scan-include, got %d", rec.Code)
+	}
+
+	// DELETE /api/scan-include non-existent -> 404
+	req = httptest.NewRequest(http.MethodDelete, "/api/scan-include?path=/not/found", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown scan_include path, got %d", rec.Code)
+	}
+
+	// DELETE /api/scan-include existing -> 200
+	req = httptest.NewRequest(http.MethodDelete, "/api/scan-include?path=/opt/data", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/scan-include failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &incResp); err != nil {
+		t.Fatalf("decode DELETE /api/scan-include: %v", err)
+	}
+	if len(incResp.ScanInclude) != 0 {
+		t.Fatalf("expected empty scan_include after delete, got %#v", incResp.ScanInclude)
+	}
+
+	// Corrupted config.yaml refuses overwrite (409) and preserves original bytes
+	corruptContent := "scan_include: [broken: {"
+	if err := os.WriteFile(cfgPath, []byte(corruptContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/scan-include", bytes.NewBufferString(`{"path":"/opt/extra"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on corrupted config.yaml for POST /api/scan-include, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodDelete, "/api/scan-include?path=/opt/extra", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on corrupted config.yaml for DELETE /api/scan-include, got %d", rec.Code)
+	}
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawCfg) != corruptContent {
+		t.Fatalf("corrupted config.yaml was overwritten: got %q", string(rawCfg))
+	}
+
+	// CSRF check blocks cross-origin POST /api/scan-include
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7890/api/scan-include", bytes.NewBufferString(`{"path":"/opt/x"}`))
+	req.Host = "127.0.0.1:7890"
+	req.Header.Set("Origin", "http://evil.example")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST /api/scan-include, got %d", rec.Code)
+	}
+
+	// Auth check in LAN mode blocks unauthenticated GET/POST /api/scan-include
+	lanHandler, _, _, _, _ := setupTestServerEnv(t, true)
+	req = httptest.NewRequest(http.MethodGet, "/api/scan-include", nil)
+	rec = httptest.NewRecorder()
+	lanHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated LAN GET /api/scan-include, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/scan-include", bytes.NewBufferString(`{"path":"/opt/x"}`))
+	rec = httptest.NewRecorder()
+	lanHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated LAN POST /api/scan-include, got %d", rec.Code)
+	}
+}
+
+func TestBuildGrowthDirsSkipsPrivateTmpRootOnly(t *testing.T) {
+	home := "/Users/tester"
+	dirs := []scanner.DirEntry{
+		{Path: "/private/tmp", Phys: 5 << 30, Files: 100, MTime: 1700000000, Depth: 2},
+		{Path: "/private/tmp/build-cache", Phys: 2 << 30, Files: 50, MTime: 1700000000, Depth: 3},
+	}
+	deltas := map[string]int64{
+		"/private/tmp":             1 << 30,
+		"/private/tmp/build-cache": 512 << 20,
+	}
+	got := buildGrowthDirs(home, dirs, deltas, 10)
+	if len(got) != 1 {
+		t.Fatalf("expected exactly 1 growth dir (skipping /private/tmp root), got %d: %+v", len(got), got)
+	}
+	if got[0].Path != "/private/tmp/build-cache" {
+		t.Fatalf("expected /private/tmp/build-cache to be retained, got %q", got[0].Path)
+	}
+}
+
+func TestSingleFileReviewItemInItemsAndPlan(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	dataDir := filepath.Join(tmp, "data")
+
+	downloadsDir := filepath.Join(home, "Downloads")
+	if err := os.MkdirAll(downloadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hugeFile := filepath.Join(downloadsDir, "ubuntu-24.04.iso")
+	if err := os.WriteFile(hugeFile, []byte("iso-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Save(cfgPath, config.DefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := &snapshot.Snapshot{
+		ID:        "2026-12-06T14-00-00",
+		CreatedAt: "2026-12-06T14:00:00+08:00",
+		System: macos.SystemContext{
+			Hostname: "test-mac",
+			HomeDir:  home,
+			RootDisk: macos.DiskUsage{Path: "/", FSType: "apfs", TotalBytes: 500 << 30, UsedBytes: 310 << 30, FreeBytes: 190 << 30, UsedPct: 62},
+		},
+		Scan: scanner.ScanResult{
+			TotalPhys: 3 << 30,
+			Dirs: []scanner.DirEntry{
+				{Path: downloadsDir, Phys: 3 << 30, Files: 1, MTime: 1700001000},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: hugeFile, Phys: 3 << 30, MTime: 1700001000},
+			},
+		},
+	}
+	if _, err := snapshot.Save(dataDir, snap, 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := dossier.SaveFindings(dataDir, []dossier.Finding{
+		{
+			Path:              "~/Downloads/ubuntu-24.04.iso",
+			Title:             "Ubuntu 安装镜像",
+			Category:          "downloads",
+			Risk:              "safe",
+			ReDownloadCost:    "low",
+			ActionMode:        "trash",
+			RecommendedAction: "trash",
+			Explain:           "已下载的系统 ISO 镜像，可按需移入废纸篓。",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h, _, err := NewHandler(Options{
+		ConfigPath: cfgPath,
+		DataDir:    dataDir,
+		HomeDir:    home,
+		LAN:        false,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler failed: %v", err)
+	}
+
+	// GET /api/items returns the single-file ReviewItem
+	req := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/items failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var itemsResp ItemsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &itemsResp); err != nil {
+		t.Fatalf("decode /api/items: %v", err)
+	}
+	var fileItem *ItemDTO
+	for i := range itemsResp.Items {
+		if itemsResp.Items[i].DisplayPath == "~/Downloads/ubuntu-24.04.iso" {
+			fileItem = &itemsResp.Items[i]
+			break
+		}
+	}
+	if fileItem == nil {
+		t.Fatalf("expected single-file ReviewItem for ~/Downloads/ubuntu-24.04.iso in /api/items, got %+v", itemsResp.Items)
+	}
+	if fileItem.Files != 1 || !fileItem.ExistsOnDisk || fileItem.Handled {
+		t.Fatalf("unexpected single-file item metadata: files=%d exists=%v handled=%v", fileItem.Files, fileItem.ExistsOnDisk, fileItem.Handled)
+	}
+
+	// POST /api/plan accepts the single-file ReviewItem
+	pl := plan.Plan{
+		Version:    1,
+		SnapshotID: snap.ID,
+		Items: []plan.PlanEntry{
+			{
+				ID:          fileItem.ID,
+				Source:      fileItem.Source,
+				Title:       fileItem.Title,
+				Action:      plan.ActionTrash,
+				ActionMode:  fileItem.ActionMode,
+				Risk:        fileItem.Risk,
+				DisplayPath: fileItem.DisplayPath,
+				Paths:       fileItem.Paths,
+				PhysBytes:   fileItem.PhysBytes,
+			},
+		},
+	}
+	rawPlan, _ := json.Marshal(pl)
+	req = httptest.NewRequest(http.MethodPost, "/api/plan", bytes.NewReader(rawPlan))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/plan failed for single-file item: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// After removing the file and recording completion history, /api/items marks it handled
+	if err := os.Remove(hugeFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.AppendHistory(dataDir, []plan.HistoryEntry{{
+		ID:          fileItem.ID,
+		Title:       fileItem.Title,
+		Action:      plan.ActionTrash,
+		DisplayPath: fileItem.DisplayPath,
+		Paths:       fileItem.Paths,
+		PhysBytes:   fileItem.PhysBytes,
+		ExecutedAt:  "2026-12-06T14:05:00+08:00",
+		Status:      plan.HistoryCompleted,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/items after delete failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &itemsResp); err != nil {
+		t.Fatalf("decode /api/items after delete: %v", err)
+	}
+	fileItem = nil
+	for i := range itemsResp.Items {
+		if itemsResp.Items[i].DisplayPath == "~/Downloads/ubuntu-24.04.iso" {
+			fileItem = &itemsResp.Items[i]
+			break
+		}
+	}
+	if fileItem == nil {
+		t.Fatalf("single-file ReviewItem missing after delete")
+	}
+	if fileItem.ExistsOnDisk || !fileItem.Handled {
+		t.Fatalf("expected single-file item to be handled after removal: exists=%v handled=%v", fileItem.ExistsOnDisk, fileItem.Handled)
 	}
 }

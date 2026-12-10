@@ -114,6 +114,7 @@ export default function App() {
   const [itemsData, setItemsData] = useState<ItemsResponse | null>(null)
   const [ignoreRules, setIgnoreRules] = useState<IgnoreRule[]>([])
   const [scanExcludes, setScanExcludes] = useState<string[]>([])
+  const [scanInclude, setScanInclude] = useState<string[]>([])
   const [decisions, setDecisions] = useState<Record<string, ActionType>>({})
   const [savedDecisions, setSavedDecisions] = useState<Record<string, ActionType>>({})
   const [backupRoot, setBackupRoot] = useState('')
@@ -152,12 +153,13 @@ export default function App() {
         apiFetch<OverviewResponse>('/api/overview'),
         apiFetch<ItemsResponse>('/api/items'),
         apiFetch<CleanupPlan>('/api/plan'),
-        apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[] }>('/api/ignore'),
+        apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[]; scan_include?: string[] }>('/api/ignore'),
       ])
       setOverview(ov)
       setItemsData(itResp)
       setIgnoreRules(ignResp.ignore ?? [])
       setScanExcludes(ignResp.scan_exclude ?? [])
+      setScanInclude(ignResp.scan_include ?? [])
       setLastSavedAt(planResp.updated_at ?? '')
 
       const savedMap: Record<string, ActionType> = {}
@@ -229,12 +231,13 @@ export default function App() {
         const [ov, itResp, ignResp] = await Promise.all([
           apiFetch<OverviewResponse>('/api/overview'),
           apiFetch<ItemsResponse>('/api/items'),
-          apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[] }>('/api/ignore'),
+          apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[]; scan_include?: string[] }>('/api/ignore'),
         ])
         setOverview(ov)
         setItemsData(itResp)
         setIgnoreRules(ignResp.ignore ?? [])
         setScanExcludes(ignResp.scan_exclude ?? [])
+        setScanInclude(ignResp.scan_include ?? [])
 
         const newlyHiddenIgnoredIds = new Set<string>()
         let resetCount = 0
@@ -673,6 +676,38 @@ export default function App() {
     }
   }
 
+  const handleAddScanInclude = async (path: string) => {
+    if (configMutating) return
+    setConfigMutating(true)
+    try {
+      await apiFetch('/api/scan-include', {
+        method: 'POST',
+        body: JSON.stringify({ path }),
+      })
+      pushToast('已添加额外扫描路径', path)
+      await refreshMetaPreservingDraft()
+    } catch (err) {
+      pushToast('添加失败', err instanceof Error ? err.message : String(err), 'error')
+      throw err
+    } finally {
+      setConfigMutating(false)
+    }
+  }
+
+  const handleRemoveScanInclude = async (path: string) => {
+    if (configMutating) return
+    setConfigMutating(true)
+    try {
+      await apiFetch(`/api/scan-include?path=${encodeURIComponent(path)}`, { method: 'DELETE' })
+      pushToast('已移除额外扫描路径', path)
+      await refreshMetaPreservingDraft()
+    } catch (err) {
+      pushToast('移除失败', err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setConfigMutating(false)
+    }
+  }
+
   const handleCopied = useCallback(
     (label: string, text?: string) => {
       pushToast(`已复制${label}`, text, 'info')
@@ -1032,6 +1067,7 @@ export default function App() {
               ignoredItems={ignoredItems}
               ignoreRules={ignoreRules}
               scanExcludes={scanExcludes}
+              scanInclude={scanInclude}
               decisions={decisions}
               busy={configMutating}
               onDecisionChange={handleDecisionChange}
@@ -1039,6 +1075,8 @@ export default function App() {
               onRemoveIgnore={handleRemoveIgnore}
               onAddScanExclude={handleAddScanExclude}
               onRemoveScanExclude={handleRemoveScanExclude}
+              onAddScanInclude={handleAddScanInclude}
+              onRemoveScanInclude={handleRemoveScanInclude}
               onCopied={handleCopied}
             />
           </TabsContent>

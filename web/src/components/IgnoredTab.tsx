@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { BellRing, EyeOff, Plus, ShieldOff, Trash2 } from 'lucide-react'
+import { BellRing, EyeOff, FolderPlus, Plus, ShieldOff, Trash2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -13,6 +13,7 @@ interface IgnoredTabProps {
   ignoredItems: ReviewItem[]
   ignoreRules: IgnoreRule[]
   scanExcludes: string[]
+  scanInclude: string[]
   decisions: Record<string, ActionType>
   busy?: boolean
   onDecisionChange: (id: string, action: ActionType) => void
@@ -25,6 +26,8 @@ interface IgnoredTabProps {
   onRemoveIgnore: (match: string) => Promise<void>
   onAddScanExclude: (path: string) => Promise<void>
   onRemoveScanExclude: (path: string) => Promise<void>
+  onAddScanInclude: (path: string) => Promise<void>
+  onRemoveScanInclude: (path: string) => Promise<void>
   onCopied?: (label: string, text?: string) => void
 }
 
@@ -32,6 +35,7 @@ export function IgnoredTab({
   ignoredItems,
   ignoreRules,
   scanExcludes,
+  scanInclude,
   decisions,
   busy = false,
   onDecisionChange,
@@ -39,10 +43,13 @@ export function IgnoredTab({
   onRemoveIgnore,
   onAddScanExclude,
   onRemoveScanExclude,
+  onAddScanInclude,
+  onRemoveScanInclude,
   onCopied,
 }: IgnoredTabProps) {
   const [onlyWake, setOnlyWake] = useState(false)
   const [newExclude, setNewExclude] = useState('')
+  const [newInclude, setNewInclude] = useState('')
 
   const sortedItems = useMemo(() => {
     const base = onlyWake ? ignoredItems.filter((it) => Boolean(it.wake_reason)) : ignoredItems
@@ -63,6 +70,17 @@ export function IgnoredTab({
     try {
       await onAddScanExclude(newExclude.trim())
       setNewExclude('')
+    } catch {
+      // Preserve input when request fails
+    }
+  }
+
+  const handleAddInclude = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!newInclude.trim() || busy) return
+    try {
+      await onAddScanInclude(newInclude.trim())
+      setNewInclude('')
     } catch {
       // Preserve input when request fails
     }
@@ -210,25 +228,80 @@ export function IgnoredTab({
               <span>添加</span>
             </Button>
           </form>
-          <div className="flex flex-wrap gap-2">
-            {scanExcludes.map((p) => (
-              <div
-                key={p}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs font-mono text-zinc-300"
-              >
-                <span>{p}</span>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onRemoveScanExclude(p)}
-                  className="text-zinc-500 hover:text-rose-300 cursor-pointer disabled:opacity-40"
-                  title="移除扫描跳过"
+          {scanExcludes.length === 0 ? (
+            <div className="text-xs text-zinc-500">尚未配置任何扫描跳过路径。</div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {scanExcludes.map((p) => (
+                <div
+                  key={p}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs font-mono text-zinc-300"
                 >
-                  ×
-                </button>
-              </div>
-            ))}
-          </div>
+                  <span>{p}</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onRemoveScanExclude(p)}
+                    className="text-zinc-500 hover:text-rose-300 cursor-pointer disabled:opacity-40"
+                    title="移除扫描跳过"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Scan Include (Extra Scan Roots) */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <FolderPlus className="h-4 w-4 text-zinc-400" />
+            <span>额外扫描路径（全盘扫描额外并入）</span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-xs text-zinc-400">
+            默认扫描 8 个标准根目录，此处配置的路径会在全盘{' '}
+            <code className="font-mono text-zinc-200">disklens scan</code> 时额外并入扫描并自动去重裁剪。
+          </p>
+          <form onSubmit={handleAddInclude} className="flex gap-2">
+            <Input
+              value={newInclude}
+              onChange={(e) => setNewInclude(e.target.value)}
+              placeholder="输入额外扫描路径，例如 /opt/data 或 ~/CustomData"
+              className="font-mono text-xs"
+            />
+            <Button type="submit" size="sm" variant="secondary" disabled={busy || !newInclude.trim()}>
+              <Plus className="h-3.5 w-3.5" />
+              <span>添加</span>
+            </Button>
+          </form>
+          {scanInclude.length === 0 ? (
+            <div className="text-xs text-zinc-500">尚未配置任何额外扫描路径。</div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {scanInclude.map((p) => (
+                <div
+                  key={p}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs font-mono text-zinc-300"
+                >
+                  <span>{p}</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onRemoveScanInclude(p)}
+                    className="text-zinc-500 hover:text-rose-300 cursor-pointer disabled:opacity-40"
+                    title="移除额外扫描路径"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </CardContent>
       </Card>
     </div>

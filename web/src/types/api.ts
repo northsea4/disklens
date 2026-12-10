@@ -154,3 +154,9 @@ export interface IgnoreRule {
   warn_growth_gb?: number
   created_at?: string
 }
+
+export interface IgnoreResponse {
+  ignore: IgnoreRule[]
+  scan_exclude: string[]
+  scan_include: string[]
+}

@@ -217,6 +217,7 @@ func NewHandler(opts Options) (http.Handler, string, error) {
 	mux.HandleFunc("/api/plan", s.handlePlan)
 	mux.HandleFunc("/api/ignore", s.handleIgnore)
 	mux.HandleFunc("/api/scan-exclude", s.handleScanExclude)
+	mux.HandleFunc("/api/scan-include", s.handleScanInclude)
 	mux.HandleFunc("/", s.handleSPA)
 
 	return s.withSecurityHeaders(s.withAuth(s.withCSRFCheck(mux))), token, nil
@@ -681,6 +682,7 @@ func (s *server) handleIgnore(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ignore":       nonNilIgnores(cfg.Ignore),
 			"scan_exclude": nonNilStrings(cfg.ScanExclude),
+			"scan_include": nonNilStrings(cfg.ScanInclude),
 		})
 	case http.MethodPost:
 		var rule config.IgnoreRule
@@ -817,6 +819,80 @@ func (s *server) handleScanExclude(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *server) handleScanInclude(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg, err := config.Load(s.opts.ConfigPath)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scan_include": nonNilStrings(cfg.ScanInclude),
+		})
+	case http.MethodPost:
+		var body struct {
+			Path string `json:"path"`
+		}
+		if !decodeJSONBody(w, r, maxJSONBodyBytes, "请求体过大", &body) {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cfg, err := config.Load(s.opts.ConfigPath)
+		if err != nil {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if err := cfg.AddScanInclude(body.Path); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := config.Save(s.opts.ConfigPath, cfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scan_include": nonNilStrings(cfg.ScanInclude),
+		})
+	case http.MethodDelete:
+		p := strings.TrimSpace(r.URL.Query().Get("path"))
+		if p == "" && r.Body != nil && r.ContentLength != 0 {
+			var body struct {
+				Path string `json:"path"`
+			}
+			if !decodeJSONBody(w, r, maxJSONBodyBytes, "请求体过大", &body) {
+				return
+			}
+			p = strings.TrimSpace(body.Path)
+		}
+		if p == "" {
+			writeJSONError(w, http.StatusBadRequest, "缺少必填参数 path")
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cfg, err := config.Load(s.opts.ConfigPath)
+		if err != nil {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if !cfg.RemoveScanInclude(p) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("未找到额外扫描路径 %q", p))
+			return
+		}
+		if err := config.Save(s.opts.ConfigPath, cfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scan_include": nonNilStrings(cfg.ScanInclude),
+		})
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+	}
+}
+
 func (s *server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeJSONError(w, http.StatusNotFound, "接口不存在")
@@ -916,7 +992,7 @@ func enrichHistory(home string, entries []plan.HistoryEntry) []HistoryEntryDTO {
 
 func buildGrowthDirs(home string, dirs []scanner.DirEntry, deltas map[string]int64, limit int) []GrowthDirDTO {
 	skip := map[string]bool{
-		"/": true, "/Applications": true, "/Library": true, "/opt": true, "/private": true, "/private/var": true,
+		"/": true, "/Applications": true, "/Library": true, "/opt": true, "/private": true, "/private/var": true, "/private/tmp": true,
 		home: true,
 		filepath.Join(home, "Library"):                     true,
 		filepath.Join(home, "Library/Application Support"): true,
