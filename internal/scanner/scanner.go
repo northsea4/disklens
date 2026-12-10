@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -128,10 +129,28 @@ func ScanPath(rootPath string, opts Options) (*ScanResult, error) {
 type SystemScanOptions struct {
 	HomeDir      string
 	ScanExcludes []string
+	ScanIncludes []string
 	MinDirBytes  uint64
 	MinFileBytes uint64
 	Threads      int
 	OnProgress   func(msg string)
+}
+
+// TargetedScanOptions configures a targeted scan over explicit directories.
+type TargetedScanOptions struct {
+	HomeDir      string
+	Paths        []string
+	ScanExcludes []string
+	MinDirBytes  uint64
+	MinFileBytes uint64
+	Threads      int
+	OnProgress   func(msg string)
+}
+
+// TargetedScanResult wraps the normalized scanned targets and merged scan result.
+type TargetedScanResult struct {
+	Targets []string    `json:"targets"`
+	Result  *ScanResult `json:"result"`
 }
 
 // ScanMacOS performs a fast, mount-safe full-disk scan across macOS standard roots
@@ -146,6 +165,7 @@ func ScanMacOS(opts SystemScanOptions) (*ScanResult, error) {
 			return nil, err
 		}
 	}
+	home = normalizeScanPath(home, home)
 	if opts.MinDirBytes == 0 {
 		opts.MinDirBytes = 20 * 1024 * 1024
 	}
@@ -156,44 +176,7 @@ func ScanMacOS(opts SystemScanOptions) (*ScanResult, error) {
 		opts.Threads = 12
 	}
 
-	exclSet := make(map[string]bool)
-	for _, ex := range opts.ScanExcludes {
-		exclSet[filepath.Clean(expandHome(home, ex))] = true
-	}
-	// Always protect default macOS virtual/cloud mount traps unless explicitly removed
-	defaultSkips := []string{
-		filepath.Join(home, "OrbStack"),
-		filepath.Join(home, "Library/CloudStorage"),
-		filepath.Join(home, "Library/Mobile Documents"),
-	}
-	for _, s := range defaultSkips {
-		exclSet[s] = true
-	}
-
-	allExcludes := make([]string, 0, len(exclSet))
-	for k := range exclSet {
-		allExcludes = append(allExcludes, k)
-	}
-
-	type target struct {
-		label    string
-		path     string
-		excludes []string
-	}
-	targets := []target{
-		{"/Applications", "/Applications", allExcludes},
-		{"/Library", "/Library", allExcludes},
-		{"/opt", "/opt", allExcludes},
-		{"/private/var", "/private/var", allExcludes},
-		{"/Users/Shared", "/Users/Shared", allExcludes},
-		{"~（不含 Library）", home, append(append([]string{}, allExcludes...), filepath.Join(home, "Library"))},
-		{"~/Library", filepath.Join(home, "Library"), allExcludes},
-	}
-
-	scanTargets := make([]scanTarget, len(targets))
-	for i, tg := range targets {
-		scanTargets[i] = scanTarget{label: tg.label, path: tg.path, excludes: tg.excludes}
-	}
+	scanTargets := buildMacOSTargets(home, opts)
 	merged := scanTargetList(scanTargets, opts, ScanPath)
 
 	// Fix home root total_phys to include ~/Library
@@ -217,6 +200,305 @@ func ScanMacOS(opts SystemScanOptions) (*ScanResult, error) {
 
 	merged.ElapsedMs = float64(time.Since(t0).Milliseconds())
 	return merged, nil
+}
+
+// ScanTargeted scans one or more explicitly specified directories.
+func ScanTargeted(opts TargetedScanOptions) (*TargetedScanResult, error) {
+	t0 := time.Now()
+	home := opts.HomeDir
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if home != "" {
+		home = normalizeScanPath(home, home)
+	}
+
+	if opts.MinDirBytes == 0 {
+		opts.MinDirBytes = 1 * 1024 * 1024
+	}
+	if opts.MinFileBytes == 0 {
+		opts.MinFileBytes = 10 * 1024 * 1024
+	}
+	if opts.Threads <= 0 {
+		opts.Threads = 12
+	}
+
+	var rawNorms []string
+	for _, raw := range opts.Paths {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		norm := normalizeScanPath(home, raw)
+		info, err := os.Stat(norm)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("定向扫描路径不存在: %s", raw)
+			}
+			return nil, fmt.Errorf("无法访问定向扫描路径 %s: %w", raw, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("定向扫描路径不是目录: %s", raw)
+		}
+		rawNorms = append(rawNorms, norm)
+	}
+	if len(rawNorms) == 0 {
+		return nil, fmt.Errorf("定向扫描路径不能为空")
+	}
+
+	// Deduplicate and prune child paths covered by a parent target.
+	keptTargets := pruneContainedPaths(rawNorms)
+
+	// Normalize excludes once.
+	exclSet := make(map[string]bool, len(opts.ScanExcludes))
+	for _, ex := range opts.ScanExcludes {
+		ex = strings.TrimSpace(ex)
+		if ex == "" {
+			continue
+		}
+		exclSet[normalizeScanPath(home, ex)] = true
+	}
+	normExcludes := make([]string, 0, len(exclSet))
+	for ex := range exclSet {
+		normExcludes = append(normExcludes, ex)
+	}
+	sort.Strings(normExcludes)
+
+	// Build scanTargets: explicit target T overrides any exclude equal to T or an ancestor of T;
+	// only excludes strictly inside T remain active.
+	scanTargets := make([]scanTarget, 0, len(keptTargets))
+	for _, tgPath := range keptTargets {
+		var subExcludes []string
+		for _, ex := range normExcludes {
+			if isStrictSubpath(ex, tgPath) {
+				subExcludes = append(subExcludes, ex)
+			}
+		}
+		scanTargets = append(scanTargets, scanTarget{
+			label:    tgPath,
+			path:     tgPath,
+			excludes: subExcludes,
+		})
+	}
+
+	sysOpts := SystemScanOptions{
+		HomeDir:      home,
+		MinDirBytes:  opts.MinDirBytes,
+		MinFileBytes: opts.MinFileBytes,
+		Threads:      opts.Threads,
+		OnProgress:   opts.OnProgress,
+	}
+	merged := scanTargetList(scanTargets, sysOpts, ScanPath)
+	if len(keptTargets) == 1 {
+		merged.Root = keptTargets[0]
+	}
+	merged.ElapsedMs = float64(time.Since(t0).Milliseconds())
+	return &TargetedScanResult{
+		Targets: keptTargets,
+		Result:  merged,
+	}, nil
+}
+
+func buildMacOSTargets(home string, opts SystemScanOptions) []scanTarget {
+	exclSet := make(map[string]bool)
+	for _, ex := range opts.ScanExcludes {
+		ex = strings.TrimSpace(ex)
+		if ex == "" {
+			continue
+		}
+		exclSet[normalizeScanPath(home, ex)] = true
+	}
+	// Always protect default macOS virtual/cloud mount traps unless explicitly removed
+	defaultSkips := []string{
+		filepath.Join(home, "OrbStack"),
+		filepath.Join(home, "Library", "CloudStorage"),
+		filepath.Join(home, "Library", "Mobile Documents"),
+	}
+	for _, s := range defaultSkips {
+		exclSet[normalizeScanPath(home, s)] = true
+	}
+
+	allExcludes := make([]string, 0, len(exclSet))
+	for k := range exclSet {
+		allExcludes = append(allExcludes, k)
+	}
+	sort.Strings(allExcludes)
+
+	homeLib := normalizeScanPath(home, filepath.Join(home, "Library"))
+	homeExcludes := append(append([]string{}, allExcludes...), homeLib)
+
+	type candidateTarget struct {
+		label         string
+		path          string
+		excludes      []string
+		excludeSubdir string // non-empty for ~ (which excludes ~/Library)
+		order         int
+	}
+
+	rawCandidates := []candidateTarget{
+		{label: "/Applications", path: normalizeScanPath(home, "/Applications"), excludes: allExcludes},
+		{label: "/Library", path: normalizeScanPath(home, "/Library"), excludes: allExcludes},
+		{label: "/opt", path: normalizeScanPath(home, "/opt"), excludes: allExcludes},
+		{label: "/private/var", path: normalizeScanPath(home, "/private/var"), excludes: allExcludes},
+		{label: "/private/tmp", path: normalizeScanPath(home, "/private/tmp"), excludes: allExcludes},
+		{label: "/Users/Shared", path: normalizeScanPath(home, "/Users/Shared"), excludes: allExcludes},
+		{label: "~（不含 Library）", path: home, excludes: homeExcludes, excludeSubdir: homeLib},
+		{label: "~/Library", path: homeLib, excludes: allExcludes},
+	}
+	for _, inc := range opts.ScanIncludes {
+		inc = strings.TrimSpace(inc)
+		if inc == "" {
+			continue
+		}
+		norm := normalizeScanPath(home, inc)
+		rawCandidates = append(rawCandidates, candidateTarget{
+			label:    inc,
+			path:     norm,
+			excludes: allExcludes,
+		})
+	}
+
+	// Step 1: Drop any root that is itself excluded or whose ancestor is excluded.
+	var active []candidateTarget
+	for i, c := range rawCandidates {
+		c.order = i
+		if isExcludedRoot(c.path, exclSet) {
+			continue
+		}
+		active = append(active, c)
+	}
+
+	// Step 2: Deduplicate and prune child roots covered by a broader parent root.
+	// Sort by path length ascending (preserve original order on ties so default roots win).
+	sort.SliceStable(active, func(i, j int) bool {
+		if len(active[i].path) != len(active[j].path) {
+			return len(active[i].path) < len(active[j].path)
+		}
+		return active[i].order < active[j].order
+	})
+
+	var kept []candidateTarget
+	for _, cand := range active {
+		covered := false
+		for _, parent := range kept {
+			if cand.path == parent.path {
+				covered = true
+				break
+			}
+			if isPathWithin(cand.path, parent.path) {
+				// If parent excludes a subdir (e.g. ~ excludes ~/Library), paths inside
+				// that excluded subdir are NOT covered by parent.
+				if parent.excludeSubdir != "" && isPathWithin(cand.path, parent.excludeSubdir) {
+					continue
+				}
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, cand)
+		}
+	}
+
+	// Restore original relative order for predictable progress output.
+	sort.Slice(kept, func(i, j int) bool { return kept[i].order < kept[j].order })
+
+	targets := make([]scanTarget, len(kept))
+	for i, k := range kept {
+		targets[i] = scanTarget{
+			label:    k.label,
+			path:     k.path,
+			excludes: k.excludes,
+		}
+	}
+	return targets
+}
+
+func pruneContainedPaths(paths []string) []string {
+	type indexed struct {
+		path  string
+		order int
+	}
+	items := make([]indexed, len(paths))
+	for i, p := range paths {
+		items[i] = indexed{path: p, order: i}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if len(items[i].path) != len(items[j].path) {
+			return len(items[i].path) < len(items[j].path)
+		}
+		return items[i].order < items[j].order
+	})
+	var kept []indexed
+	for _, item := range items {
+		covered := false
+		for _, p := range kept {
+			if isPathWithin(item.path, p.path) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, item)
+		}
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].order < kept[j].order })
+	out := make([]string, len(kept))
+	for i, k := range kept {
+		out[i] = k.path
+	}
+	return out
+}
+
+func normalizeScanPath(home, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	expanded := expandHome(home, p)
+	cleaned := filepath.Clean(expanded)
+	if !filepath.IsAbs(cleaned) {
+		if abs, err := filepath.Abs(cleaned); err == nil {
+			cleaned = filepath.Clean(abs)
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+func isPathWithin(child, parent string) bool {
+	child = filepath.Clean(child)
+	parent = filepath.Clean(parent)
+	if child == parent {
+		return true
+	}
+	if parent == "/" {
+		return strings.HasPrefix(child, "/")
+	}
+	return strings.HasPrefix(child, parent+"/")
+}
+
+func isStrictSubpath(child, parent string) bool {
+	child = filepath.Clean(child)
+	parent = filepath.Clean(parent)
+	if child == parent {
+		return false
+	}
+	if parent == "/" {
+		return strings.HasPrefix(child, "/")
+	}
+	return strings.HasPrefix(child, parent+"/")
+}
+
+func isExcludedRoot(targetPath string, exclSet map[string]bool) bool {
+	for ex := range exclSet {
+		if isPathWithin(targetPath, ex) {
+			return true
+		}
+	}
+	return false
 }
 
 type scanTarget struct {

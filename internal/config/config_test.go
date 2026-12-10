@@ -3,7 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestIgnoreMatchAndWatchdog(t *testing.T) {
@@ -99,5 +102,107 @@ func TestAddIgnoreTypeValidation(t *testing.T) {
 	}
 	if r, _ := cfg.MatchIgnore("/Users/alice", "~/dev-other/app/node_modules", "", 1<<30, 0); r != nil {
 		t.Fatalf("expected ~/dev/**/node_modules not to match sibling ~/dev-other/app/node_modules, got %+v", r)
+	}
+}
+
+func TestScanIncludeAddRemoveAndRoundTrip(t *testing.T) {
+	cfg := DefaultConfig()
+	if err := cfg.AddScanInclude("   "); err == nil {
+		t.Fatalf("expected empty scan_include to fail")
+	}
+	if err := cfg.AddScanInclude(" /Volumes/Data "); err != nil {
+		t.Fatalf("AddScanInclude failed: %v", err)
+	}
+	if err := cfg.AddScanInclude("/Volumes/Data"); err != nil {
+		t.Fatalf("duplicate AddScanInclude failed: %v", err)
+	}
+	if len(cfg.ScanInclude) != 1 || cfg.ScanInclude[0] != "/Volumes/Data" {
+		t.Fatalf("unexpected ScanInclude after dedup: %+v", cfg.ScanInclude)
+	}
+
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	if err := Save(p, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "extra:") {
+		t.Fatalf("expected empty Extra not to emit extra key, got:\n%s", string(raw))
+	}
+
+	loaded, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(loaded.ScanInclude) != 1 || loaded.ScanInclude[0] != "/Volumes/Data" {
+		t.Fatalf("unexpected ScanInclude after Load: %+v", loaded.ScanInclude)
+	}
+	if loaded.RemoveScanInclude("/not/present") {
+		t.Fatalf("expected RemoveScanInclude on missing path to return false")
+	}
+	if !loaded.RemoveScanInclude("/Volumes/Data") {
+		t.Fatalf("expected RemoveScanInclude on existing path to return true")
+	}
+	if len(loaded.ScanInclude) != 0 {
+		t.Fatalf("expected empty ScanInclude after removal, got %+v", loaded.ScanInclude)
+	}
+}
+
+func TestSaveLoadPreservesUnknownTopLevelFields(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	initialYAML := `version: 1
+max_snapshots: 15
+future_flag: true
+custom_nested:
+  threshold: 42
+  tags:
+    - alpha
+    - beta
+`
+	if err := os.WriteFile(p, []byte(initialYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if err := cfg.AddScanInclude("/data/workspace"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Save(p, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("yaml.Unmarshal saved config failed: %v", err)
+	}
+	if flag, ok := doc["future_flag"].(bool); !ok || !flag {
+		t.Fatalf("expected unknown top-level field future_flag=true preserved, got %#v", doc["future_flag"])
+	}
+	nested, ok := doc["custom_nested"].(map[string]any)
+	if !ok || nested["threshold"] != 42 {
+		t.Fatalf("expected unknown nested field preserved, got %#v", doc["custom_nested"])
+	}
+	if _, hasExtraKey := doc["extra"]; hasExtraKey {
+		t.Fatalf("expected inline Extra not to serialize literal 'extra' key, got:\n%s", string(raw))
+	}
+
+	reloaded, err := Load(p)
+	if err != nil {
+		t.Fatalf("second Load failed: %v", err)
+	}
+	if len(reloaded.ScanInclude) != 1 || reloaded.ScanInclude[0] != "/data/workspace" {
+		t.Fatalf("expected scan_include preserved across round-trip, got %+v", reloaded.ScanInclude)
+	}
+	if reloaded.MaxSnapshots != 15 {
+		t.Fatalf("expected max_snapshots=15 preserved, got %d", reloaded.MaxSnapshots)
 	}
 }

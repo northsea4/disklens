@@ -135,3 +135,194 @@ func TestScanPathSkipsExcludedRoot(t *testing.T) {
 		t.Fatalf("expected empty scan result when root is in Excludes, got %+v", res)
 	}
 }
+
+func TestBuildMacOSTargetsDefaultDedupAndPruning(t *testing.T) {
+	home := "/Users/alice"
+	targets := buildMacOSTargets(home, SystemScanOptions{
+		HomeDir: home,
+		ScanIncludes: []string{
+			"/tmp",              // symlink -> /private/tmp, should dedup
+			"~/Downloads",       // covered by ~ (excluding ~/Library)
+			"~/Library/Caches",  // covered by ~/Library
+			"/private/tmp/work", // covered by /private/tmp
+			"/Volumes/Extra",    // new root, must be kept
+		},
+	})
+
+	paths := make(map[string]int, len(targets))
+	for _, tg := range targets {
+		paths[tg.path]++
+	}
+
+	for _, mustHave := range []string{
+		"/Applications",
+		"/Library",
+		"/opt",
+		"/private/var",
+		"/private/tmp",
+		"/Users/Shared",
+		home,
+		filepath.Join(home, "Library"),
+		"/Volumes/Extra",
+	} {
+		if paths[mustHave] != 1 {
+			t.Fatalf("expected target %q exactly once, got count=%d (all=%+v)", mustHave, paths[mustHave], paths)
+		}
+	}
+	for _, mustPrune := range []string{
+		"/tmp",
+		filepath.Join(home, "Downloads"),
+		filepath.Join(home, "Library", "Caches"),
+		"/private/tmp/work",
+	} {
+		if paths[mustPrune] != 0 {
+			t.Fatalf("expected target %q to be pruned, got all=%+v", mustPrune, paths)
+		}
+	}
+}
+
+func TestBuildMacOSTargetsRootExcludeAndSymlink(t *testing.T) {
+	home := "/Users/alice"
+	targets := buildMacOSTargets(home, SystemScanOptions{
+		HomeDir:      home,
+		ScanExcludes: []string{"/tmp", "~/Library"},
+		ScanIncludes: []string{"/private/tmp/sub", "~/Library/Caches"},
+	})
+	for _, tg := range targets {
+		if tg.path == "/private/tmp" || tg.path == "/private/tmp/sub" {
+			t.Fatalf("expected /private/tmp and its child to be skipped via /tmp exclude, got %+v", tg)
+		}
+		if tg.path == filepath.Join(home, "Library") || tg.path == filepath.Join(home, "Library", "Caches") {
+			t.Fatalf("expected ~/Library and its child to be skipped via exclude, got %+v", tg)
+		}
+	}
+}
+
+func TestScanTargetedValidationDedupAndExcludeOverride(t *testing.T) {
+	// 1. Validation errors
+	if _, err := ScanTargeted(TargetedScanOptions{Paths: nil}); err == nil {
+		t.Fatalf("expected error on empty Paths")
+	}
+	if _, err := ScanTargeted(TargetedScanOptions{Paths: []string{filepath.Join(t.TempDir(), "missing")}}); err == nil {
+		t.Fatalf("expected error on nonexistent path")
+	}
+	filePath := filepath.Join(t.TempDir(), "single.txt")
+	if err := os.WriteFile(filePath, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ScanTargeted(TargetedScanOptions{Paths: []string{filePath}}); err == nil {
+		t.Fatalf("expected error when target path is a regular file")
+	}
+
+	// 2. Dedup + parent-child pruning + explicit target overrides self/ancestor exclude while keeping sub-excludes
+	base := t.TempDir()
+	rootA := filepath.Join(base, "rootA")
+	childA := filepath.Join(rootA, "sub")
+	skipSub := filepath.Join(rootA, "skip_me")
+	for _, d := range []string{childA, skipSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkA := filepath.Join(base, "linkA")
+	if err := os.Symlink(rootA, linkA); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, 8192)
+	for i := range buf {
+		buf[i] = byte(i % 239)
+	}
+	keepFile := filepath.Join(childA, "keep.bin")
+	skipFile := filepath.Join(skipSub, "ignored.bin")
+	if err := os.WriteFile(keepFile, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skipFile, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ScanTargeted(TargetedScanOptions{
+		HomeDir: base,
+		Paths:   []string{rootA, childA, linkA},
+		ScanExcludes: []string{
+			base,    // ancestor of rootA -> must be overridden for explicit target rootA
+			rootA,   // equal to rootA -> must be overridden for explicit target rootA
+			skipSub, // strictly inside rootA -> must still be excluded!
+		},
+		MinDirBytes:  1,
+		MinFileBytes: 1,
+		Threads:      2,
+	})
+	if err != nil {
+		t.Fatalf("ScanTargeted failed: %v", err)
+	}
+	normRootA := normalizeScanPath(base, rootA)
+	if len(res.Targets) != 1 || res.Targets[0] != normRootA {
+		t.Fatalf("expected pruned single target %q, got %+v", normRootA, res.Targets)
+	}
+	if res.Result.TotalFiles != 1 {
+		t.Fatalf("expected 1 file (keep.bin only, skip_me excluded, no double count), got %d", res.Result.TotalFiles)
+	}
+	if len(res.Result.LargeFiles) != 1 || filepath.Base(res.Result.LargeFiles[0].Path) != "keep.bin" {
+		t.Fatalf("expected keep.bin in LargeFiles, got %+v", res.Result.LargeFiles)
+	}
+}
+
+func TestScanTargetedRelativePathAbsDedupAndExclude(t *testing.T) {
+	base := t.TempDir()
+	subDir := filepath.Join(base, "sub")
+	nestedDir := filepath.Join(subDir, "nested")
+	skipDir := filepath.Join(subDir, "skip")
+	for _, d := range []string{nestedDir, skipDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	buf := make([]byte, 4096)
+	for i := range buf {
+		buf[i] = byte(i % 251)
+	}
+	if err := os.WriteFile(filepath.Join(nestedDir, "keep.bin"), buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skipDir, "ignored.bin"), buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(base); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	absNested := filepath.Join(base, "sub", "nested")
+	absSkip := filepath.Join(base, "sub", "skip")
+
+	res, err := ScanTargeted(TargetedScanOptions{
+		HomeDir:      base,
+		Paths:        []string{"./sub", absNested},
+		ScanExcludes: []string{absSkip},
+		MinDirBytes:  1,
+		MinFileBytes: 1,
+		Threads:      2,
+	})
+	if err != nil {
+		t.Fatalf("ScanTargeted with relative path failed: %v", err)
+	}
+
+	wantRoot := normalizeScanPath(base, subDir)
+	if !filepath.IsAbs(res.Targets[0]) || len(res.Targets) != 1 || res.Targets[0] != wantRoot {
+		t.Fatalf("expected single absolute target %q after relative+absolute pruning, got %+v", wantRoot, res.Targets)
+	}
+	if res.Result.TotalFiles != 1 {
+		t.Fatalf("expected 1 file (skip excluded via abs path, nested pruned without double count), got %d", res.Result.TotalFiles)
+	}
+	if len(res.Result.LargeFiles) != 1 || filepath.Base(res.Result.LargeFiles[0].Path) != "keep.bin" {
+		t.Fatalf("expected keep.bin in LargeFiles, got %+v", res.Result.LargeFiles)
+	}
+}

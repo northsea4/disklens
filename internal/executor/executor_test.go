@@ -651,3 +651,160 @@ func TestMultiHopDanglingSymlinkAndBackupRootValidationAndSessionUniqueness(t *t
 		t.Fatalf("second session manifest missing: %v", err)
 	}
 }
+
+func TestCheckRedlineTempRootsBlockedButChildrenAllowed(t *testing.T) {
+	home := "/Users/alice"
+	blocked := []string{
+		"/private/tmp",
+		"/tmp",
+		"/private/var",
+		"/private/var/tmp",
+		"/private/var/folders",
+	}
+	for _, p := range blocked {
+		if err := CheckRedline(home, p); err == nil {
+			t.Fatalf("expected temp/var root %q to be blocked by exactRedlines", p)
+		}
+	}
+
+	allowed := []string{
+		"/private/tmp/my-build-cache",
+		"/private/tmp/huge.iso",
+		"/tmp/huge.iso",
+		"/private/var/tmp/old-dump.tar",
+		"/private/var/folders/xx/yy/T/scratch.bin",
+	}
+	for _, p := range allowed {
+		if err := CheckRedline(home, p); err != nil {
+			t.Fatalf("expected child path %q to be allowed, got error: %v", p, err)
+		}
+	}
+}
+
+func TestSingleFileTrashAndBackupThenTrash(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	backupRoot := filepath.Join(tmp, "backups")
+	fakeTrash := filepath.Join(tmp, "trash")
+	downloadsDir := filepath.Join(home, "Downloads")
+	for _, d := range []string{downloadsDir, dataDir, backupRoot, fakeTrash} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. ActionTrash on standalone file
+	trashFile := filepath.Join(downloadsDir, "old-installer.dmg")
+	if err := os.WriteFile(trashFile, []byte("dmg-payload-12345"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var trashedPaths []string
+	trashPlan := &plan.Plan{
+		Version: 1,
+		Items: []plan.PlanEntry{
+			{
+				ID:          "single-trash",
+				Title:       "Old Installer",
+				Action:      plan.ActionTrash,
+				DisplayPath: "~/Downloads/old-installer.dmg",
+				Paths:       []string{"~/Downloads/old-installer.dmg"},
+				PhysBytes:   17,
+			},
+		},
+	}
+	repTrash, err := Run(context.Background(), trashPlan, Options{
+		HomeDir:       home,
+		DataDir:       dataDir,
+		Apply:         true,
+		RunningAppsFn: func() []string { return nil },
+		TrashFn: func(absPath string) error {
+			trashedPaths = append(trashedPaths, absPath)
+			return os.Rename(absPath, filepath.Join(fakeTrash, filepath.Base(absPath)))
+		},
+	})
+	if err != nil || repTrash.HasErrors || !repTrash.CompletedIDs["single-trash"] {
+		t.Fatalf("single-file ActionTrash failed: err=%v rep=%+v", err, repTrash)
+	}
+	if len(trashedPaths) != 1 || trashedPaths[0] != trashFile {
+		t.Fatalf("expected trashed path %q, got %+v", trashFile, trashedPaths)
+	}
+	if _, err := os.Stat(trashFile); !os.IsNotExist(err) {
+		t.Fatalf("expected single file removed from original location, stat err=%v", err)
+	}
+
+	// 2. ActionBackupThenTrash on standalone file: tar + verify + SHA256 + manifest + restore.sh + round-trip restore
+	backupFile := filepath.Join(downloadsDir, "important-dump.bin")
+	payload := bytes.Repeat([]byte("disklens-single-file-backup-payload\n"), 256)
+	if err := os.WriteFile(backupFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backupPlan := &plan.Plan{
+		Version:    1,
+		BackupRoot: backupRoot,
+		Items: []plan.PlanEntry{
+			{
+				ID:          "single-backup",
+				Title:       "Important Dump",
+				Action:      plan.ActionBackupThenTrash,
+				DisplayPath: "~/Downloads/important-dump.bin",
+				Paths:       []string{"~/Downloads/important-dump.bin"},
+				PhysBytes:   uint64(len(payload)),
+			},
+		},
+	}
+	valRep, err := Validate(backupPlan, Options{
+		HomeDir:       home,
+		DataDir:       dataDir,
+		RunningAppsFn: func() []string { return nil },
+		DiskUsageFn: func(path string) (macos.DiskUsage, error) {
+			return macos.DiskUsage{Path: path, FSType: "apfs", FreeBytes: 20 << 30}, nil
+		},
+	})
+	if err != nil || valRep.HasErrors {
+		t.Fatalf("Validate on single-file backup plan failed: err=%v rep=%+v", err, valRep)
+	}
+
+	repBackup, err := Run(context.Background(), backupPlan, Options{
+		HomeDir:                home,
+		DataDir:                dataDir,
+		BackupRoot:             backupRoot,
+		Apply:                  true,
+		SkipBackupSpaceReserve: true,
+		RunningAppsFn:          func() []string { return nil },
+		TrashFn: func(absPath string) error {
+			return os.Rename(absPath, filepath.Join(fakeTrash, filepath.Base(absPath)))
+		},
+	})
+	if err != nil || repBackup.HasErrors || !repBackup.CompletedIDs["single-backup"] {
+		t.Fatalf("single-file ActionBackupThenTrash failed: err=%v rep=%+v", err, repBackup)
+	}
+	if _, err := os.Stat(backupFile); !os.IsNotExist(err) {
+		t.Fatalf("expected backed-up single file to be trashed, stat err=%v", err)
+	}
+
+	// Verify manifest.json and run restore.sh to confirm byte-for-byte restoration
+	manifestRaw, err := os.ReadFile(filepath.Join(repBackup.BackupSession, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json failed: %v", err)
+	}
+	var m Manifest
+	if err := json.Unmarshal(manifestRaw, &m); err != nil {
+		t.Fatalf("unmarshal manifest.json failed: %v", err)
+	}
+	if len(m.Items) != 1 || !m.Items[0].Trashed || m.Items[0].SHA256 == "" {
+		t.Fatalf("unexpected manifest items: %+v", m.Items)
+	}
+
+	restoreCmd := exec.Command("bash", filepath.Join(repBackup.BackupSession, "restore.sh"))
+	if out, err := restoreCmd.CombinedOutput(); err != nil {
+		t.Fatalf("restore.sh failed: %v\n%s", err, string(out))
+	}
+	restored, err := os.ReadFile(backupFile)
+	if err != nil {
+		t.Fatalf("read restored single file failed: %v", err)
+	}
+	if !bytes.Equal(restored, payload) {
+		t.Fatalf("restored single file payload mismatch: got %d bytes, want %d bytes", len(restored), len(payload))
+	}
+}

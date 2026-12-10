@@ -27,12 +27,14 @@ type IgnoreRule struct {
 }
 
 type Config struct {
-	Version      int          `yaml:"version" json:"version"`
-	BackupRoot   string       `yaml:"backup_root,omitempty" json:"backup_root,omitempty"`
-	MaxSnapshots int          `yaml:"max_snapshots,omitempty" json:"max_snapshots,omitempty"`
-	ProjectRoots []string     `yaml:"project_roots,omitempty" json:"project_roots,omitempty"`
-	Ignore       []IgnoreRule `yaml:"ignore,omitempty" json:"ignore,omitempty"`
-	ScanExclude  []string     `yaml:"scan_exclude,omitempty" json:"scan_exclude,omitempty"`
+	Version      int            `yaml:"version" json:"version"`
+	BackupRoot   string         `yaml:"backup_root,omitempty" json:"backup_root,omitempty"`
+	MaxSnapshots int            `yaml:"max_snapshots,omitempty" json:"max_snapshots,omitempty"`
+	ProjectRoots []string       `yaml:"project_roots,omitempty" json:"project_roots,omitempty"`
+	Ignore       []IgnoreRule   `yaml:"ignore,omitempty" json:"ignore,omitempty"`
+	ScanExclude  []string       `yaml:"scan_exclude,omitempty" json:"scan_exclude,omitempty"`
+	ScanInclude  []string       `yaml:"scan_include,omitempty" json:"scan_include,omitempty"`
+	Extra        map[string]any `yaml:",inline" json:"-"`
 }
 
 func DefaultConfigPath(home string) string {
@@ -202,6 +204,36 @@ func (c *Config) RemoveScanExclude(p string) bool {
 		kept = append(kept, existing)
 	}
 	c.ScanExclude = kept
+	return removed
+}
+
+// AddScanInclude appends a scan-include path if not already present.
+func (c *Config) AddScanInclude(p string) error {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return fmt.Errorf("扫描补充路径（scan_include）不能为空")
+	}
+	for _, existing := range c.ScanInclude {
+		if existing == p {
+			return nil
+		}
+	}
+	c.ScanInclude = append(c.ScanInclude, p)
+	return nil
+}
+
+// RemoveScanInclude removes a scan-include path and returns true if found.
+func (c *Config) RemoveScanInclude(p string) bool {
+	kept := c.ScanInclude[:0]
+	removed := false
+	for _, existing := range c.ScanInclude {
+		if existing == p {
+			removed = true
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	c.ScanInclude = kept
 	return removed
 }
 

@@ -266,6 +266,11 @@ func matchRedlinePath(home, cleanAbs string) error {
 		"/Users",
 		"/opt",
 		"/opt/homebrew",
+		"/private/tmp",
+		"/tmp",
+		"/private/var",
+		"/private/var/tmp",
+		"/private/var/folders",
 	}
 	for _, h := range homeVariants {
 		exactRedlines = append(exactRedlines,
