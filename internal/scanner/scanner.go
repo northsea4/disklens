@@ -179,24 +179,8 @@ func ScanMacOS(opts SystemScanOptions) (*ScanResult, error) {
 	scanTargets := buildMacOSTargets(home, opts)
 	merged := scanTargetList(scanTargets, opts, ScanPath)
 
-	// Fix home root total_phys to include ~/Library
-	dirMap := make(map[string]DirEntry, len(merged.Dirs))
-	for _, d := range merged.Dirs {
-		dirMap[d.Path] = d
-	}
-	if hEntry, ok := dirMap[home]; ok {
-		if libEntry, ok2 := dirMap[filepath.Join(home, "Library")]; ok2 {
-			hEntry.Phys += libEntry.Phys
-			hEntry.App += libEntry.App
-			hEntry.Files += libEntry.Files
-			dirMap[home] = hEntry
-			merged.Dirs = make([]DirEntry, 0, len(dirMap))
-			for _, d := range dirMap {
-				merged.Dirs = append(merged.Dirs, d)
-			}
-			sort.Slice(merged.Dirs, func(i, j int) bool { return merged.Dirs[i].Phys > merged.Dirs[j].Phys })
-		}
-	}
+	// Fix home root total_phys to include ~/Library only when ~ and ~/Library were scanned separately.
+	mergeHomeLibraryStats(merged, scanTargets, home, normalizeScanPath(home, filepath.Join(home, "Library")))
 
 	merged.ElapsedMs = float64(time.Since(t0).Milliseconds())
 	return merged, nil
@@ -265,21 +249,8 @@ func ScanTargeted(opts TargetedScanOptions) (*TargetedScanResult, error) {
 	sort.Strings(normExcludes)
 
 	// Build scanTargets: explicit target T overrides any exclude equal to T or an ancestor of T;
-	// only excludes strictly inside T remain active.
-	scanTargets := make([]scanTarget, 0, len(keptTargets))
-	for _, tgPath := range keptTargets {
-		var subExcludes []string
-		for _, ex := range normExcludes {
-			if isStrictSubpath(ex, tgPath) {
-				subExcludes = append(subExcludes, ex)
-			}
-		}
-		scanTargets = append(scanTargets, scanTarget{
-			label:    tgPath,
-			path:     tgPath,
-			excludes: subExcludes,
-		})
-	}
+	// only excludes strictly inside T remain active. Also protect against APFS Firmlink double-counting.
+	scanTargets := buildTargetedScanTargets(keptTargets, normExcludes)
 
 	sysOpts := SystemScanOptions{
 		HomeDir:      home,
@@ -405,13 +376,89 @@ func buildMacOSTargets(home string, opts SystemScanOptions) []scanTarget {
 
 	targets := make([]scanTarget, len(kept))
 	for i, k := range kept {
+		excludes := k.excludes
+		if isStrictSubpath(apfsDataVolumePath, k.path) {
+			excludes = appendUniquePath(append([]string(nil), excludes...), apfsDataVolumePath)
+		}
 		targets[i] = scanTarget{
 			label:    k.label,
 			path:     k.path,
-			excludes: k.excludes,
+			excludes: excludes,
 		}
 	}
 	return targets
+}
+
+const apfsDataVolumePath = "/System/Volumes/Data"
+
+func buildTargetedScanTargets(keptTargets, normExcludes []string) []scanTarget {
+	scanTargets := make([]scanTarget, 0, len(keptTargets))
+	for _, tgPath := range keptTargets {
+		var subExcludes []string
+		for _, ex := range normExcludes {
+			if isStrictSubpath(ex, tgPath) {
+				subExcludes = append(subExcludes, ex)
+			}
+		}
+		if isStrictSubpath(apfsDataVolumePath, tgPath) {
+			subExcludes = appendUniquePath(subExcludes, apfsDataVolumePath)
+		}
+		scanTargets = append(scanTargets, scanTarget{
+			label:    tgPath,
+			path:     tgPath,
+			excludes: subExcludes,
+		})
+	}
+	return scanTargets
+}
+
+func appendUniquePath(list []string, p string) []string {
+	for _, existing := range list {
+		if existing == p {
+			return list
+		}
+	}
+	return append(list, p)
+}
+
+func hasSplitHomeAndLibrary(targets []scanTarget, home, homeLib string) bool {
+	var hasSplitHome, hasLib bool
+	for _, tg := range targets {
+		if tg.path == home {
+			for _, ex := range tg.excludes {
+				if ex == homeLib {
+					hasSplitHome = true
+					break
+				}
+			}
+		} else if tg.path == homeLib {
+			hasLib = true
+		}
+	}
+	return hasSplitHome && hasLib
+}
+
+func mergeHomeLibraryStats(merged *ScanResult, scanTargets []scanTarget, home, homeLib string) {
+	if !hasSplitHomeAndLibrary(scanTargets, home, homeLib) {
+		return
+	}
+	dirMap := make(map[string]DirEntry, len(merged.Dirs))
+	for _, d := range merged.Dirs {
+		dirMap[d.Path] = d
+	}
+	if hEntry, ok := dirMap[home]; ok {
+		if libEntry, ok2 := dirMap[homeLib]; ok2 {
+			hEntry.Phys += libEntry.Phys
+			hEntry.App += libEntry.App
+			hEntry.Files += libEntry.Files
+			dirMap[home] = hEntry
+			merged.Dirs = make([]DirEntry, 0, len(dirMap))
+			for _, d := range dirMap {
+				merged.Dirs = append(merged.Dirs, d)
+			}
+			sort.Slice(merged.Dirs, func(i, j int) bool { return merged.Dirs[i].Phys > merged.Dirs[j].Phys })
+		}
+	}
 }
 
 func pruneContainedPaths(paths []string) []string {

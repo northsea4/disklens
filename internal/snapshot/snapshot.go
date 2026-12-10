@@ -164,7 +164,7 @@ func LoadLatestTwo(dataDir string) (*Snapshot, *Snapshot, []string, error) {
 	return latest, prev, files, nil
 }
 
-// ComputeDirDeltas calculates (curr.Phys - prev.Phys) for each directory path.
+// ComputeDirDeltas calculates (curr.Phys - prev.Phys) for each directory and large-file path.
 func ComputeDirDeltas(prev, curr *Snapshot) map[string]int64 {
 	deltas := make(map[string]int64)
 	if prev == nil || curr == nil {
@@ -179,6 +179,20 @@ func ComputeDirDeltas(prev, curr *Snapshot) map[string]int64 {
 			deltas[d.Path] = int64(d.Phys) - int64(old)
 		} else {
 			deltas[d.Path] = int64(d.Phys)
+		}
+	}
+	prevFiles := make(map[string]uint64, len(prev.Scan.LargeFiles))
+	for _, f := range prev.Scan.LargeFiles {
+		prevFiles[f.Path] = f.Phys
+	}
+	for _, f := range curr.Scan.LargeFiles {
+		if _, exists := deltas[f.Path]; exists {
+			continue
+		}
+		if old, ok := prevFiles[f.Path]; ok {
+			deltas[f.Path] = int64(f.Phys) - int64(old)
+		} else {
+			deltas[f.Path] = int64(f.Phys)
 		}
 	}
 	return deltas

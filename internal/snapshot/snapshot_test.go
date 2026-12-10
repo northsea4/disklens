@@ -52,3 +52,38 @@ func TestMultiSnapshotSavePruneAndDiff(t *testing.T) {
 		t.Fatalf("expected +2GiB delta for db, got %d", deltas["/Users/a/dev/db"])
 	}
 }
+
+func TestComputeDirDeltasIncludesLargeFiles(t *testing.T) {
+	prev := &Snapshot{
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: "/Users/a/Downloads", Phys: 5 << 30},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: "/Users/a/Downloads/vm.img", Phys: 2 << 30},
+			},
+		},
+	}
+	curr := &Snapshot{
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: "/Users/a/Downloads", Phys: 10 << 30},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: "/Users/a/Downloads/vm.img", Phys: 6 << 30},
+				{Path: "/private/tmp/new-dump.bin", Phys: 3 << 30},
+			},
+		},
+	}
+
+	deltas := ComputeDirDeltas(prev, curr)
+	if deltas["/Users/a/Downloads"] != 5<<30 {
+		t.Fatalf("expected dir delta +5GiB, got %d", deltas["/Users/a/Downloads"])
+	}
+	if deltas["/Users/a/Downloads/vm.img"] != 4<<30 {
+		t.Fatalf("expected existing large file delta +4GiB, got %d", deltas["/Users/a/Downloads/vm.img"])
+	}
+	if deltas["/private/tmp/new-dump.bin"] != 3<<30 {
+		t.Fatalf("expected new large file delta +3GiB, got %d", deltas["/private/tmp/new-dump.bin"])
+	}
+}

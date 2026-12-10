@@ -326,3 +326,85 @@ func TestScanTargetedRelativePathAbsDedupAndExclude(t *testing.T) {
 		t.Fatalf("expected keep.bin in LargeFiles, got %+v", res.Result.LargeFiles)
 	}
 }
+
+func TestAPFSDataVolumeAutoExcludedOnBroadRoots(t *testing.T) {
+	home := "/Users/alice"
+
+	// 1. buildMacOSTargets with "/" in ScanIncludes must inject /System/Volumes/Data into excludes
+	macTargets := buildMacOSTargets(home, SystemScanOptions{
+		HomeDir:      home,
+		ScanIncludes: []string{"/"},
+	})
+	if len(macTargets) != 1 || macTargets[0].path != "/" {
+		t.Fatalf("expected single '/' target when '/' included, got %+v", macTargets)
+	}
+	foundDataExcl := false
+	for _, ex := range macTargets[0].excludes {
+		if ex == apfsDataVolumePath {
+			foundDataExcl = true
+			break
+		}
+	}
+	if !foundDataExcl {
+		t.Fatalf("expected %q auto-excluded when scanning '/', got excludes=%+v", apfsDataVolumePath, macTargets[0].excludes)
+	}
+
+	// 2. buildTargetedScanTargets: "/" and "/System/Volumes" exclude /System/Volumes/Data,
+	//    but explicit "/System/Volumes/Data" does NOT exclude itself.
+	targeted := buildTargetedScanTargets([]string{"/", "/System/Volumes", apfsDataVolumePath}, nil)
+	hasExcl := func(list []string, target string) bool {
+		for _, item := range list {
+			if item == target {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasExcl(targeted[0].excludes, apfsDataVolumePath) {
+		t.Fatalf("expected '/' targeted scan to auto-exclude %q, got %+v", apfsDataVolumePath, targeted[0].excludes)
+	}
+	if !hasExcl(targeted[1].excludes, apfsDataVolumePath) {
+		t.Fatalf("expected '/System/Volumes' targeted scan to auto-exclude %q, got %+v", apfsDataVolumePath, targeted[1].excludes)
+	}
+	if hasExcl(targeted[2].excludes, apfsDataVolumePath) {
+		t.Fatalf("expected explicit %q targeted scan NOT to exclude itself, got %+v", apfsDataVolumePath, targeted[2].excludes)
+	}
+}
+
+func TestMergeHomeLibraryStatsOnlyWhenSplit(t *testing.T) {
+	home := "/Users/alice"
+	homeLib := filepath.Join(home, "Library")
+
+	// Case A: scan_include contains /Users -> ~ and ~/Library are pruned; /Users single-pass already includes ~/Library.
+	targetsWithUsers := buildMacOSTargets(home, SystemScanOptions{
+		HomeDir:      home,
+		ScanIncludes: []string{"/Users"},
+	})
+	mergedWithUsers := &ScanResult{
+		Dirs: []DirEntry{
+			{Path: home, Phys: 10 << 30, App: 10 << 30, Files: 100},
+			{Path: homeLib, Phys: 4 << 30, App: 4 << 30, Files: 40},
+		},
+	}
+	mergeHomeLibraryStats(mergedWithUsers, targetsWithUsers, home, homeLib)
+	for _, d := range mergedWithUsers.Dirs {
+		if d.Path == home && d.Phys != 10<<30 {
+			t.Fatalf("expected home Phys to stay 10GiB (no double-add) when /Users included, got %d", d.Phys)
+		}
+	}
+
+	// Case B: default split targets (~ excluding ~/Library + ~/Library) -> must add ~/Library into ~.
+	defaultTargets := buildMacOSTargets(home, SystemScanOptions{HomeDir: home})
+	mergedSplit := &ScanResult{
+		Dirs: []DirEntry{
+			{Path: home, Phys: 6 << 30, App: 6 << 30, Files: 60},
+			{Path: homeLib, Phys: 4 << 30, App: 4 << 30, Files: 40},
+		},
+	}
+	mergeHomeLibraryStats(mergedSplit, defaultTargets, home, homeLib)
+	for _, d := range mergedSplit.Dirs {
+		if d.Path == home && (d.Phys != 10<<30 || d.Files != 100) {
+			t.Fatalf("expected split home Phys to merge to 10GiB/100 files, got %+v", d)
+		}
+	}
+}

@@ -365,3 +365,151 @@ func TestMergeFindingsSingleFileAndIgnore(t *testing.T) {
 		t.Fatalf("unexpected merged redactedFile item: %+v", items[1])
 	}
 }
+
+func TestMergeFindingsDeduplicatesMultiAliasesAndTmpSymlink(t *testing.T) {
+	home := "/Users/alice"
+	downloadsFile := filepath.Join(home, "Downloads/big.iso")
+	workDir := filepath.Join(home, "work/alice/cache")
+	tmpFile := "/private/tmp/huge-dump.bin"
+
+	snap := &snapshot.Snapshot{
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: workDir, Phys: 4 << 30, Files: 20, MTime: 1700000000},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: downloadsFile, Phys: 5 << 30, MTime: 1700000000},
+				{Path: tmpFile, Phys: 3 << 30, MTime: 1700000000},
+			},
+		},
+	}
+
+	// findings.json containing multiple path variants for the same entries + /tmp symlink alias
+	cached := map[string]Finding{
+		"~/Downloads/big.iso": {
+			Path: "~/Downloads/big.iso", Title: "Big ISO (tilde)", Risk: "safe", ReDownloadCost: "low", ActionMode: "trash", RecommendedAction: "trash", Explain: "iso",
+		},
+		downloadsFile: {
+			Path: downloadsFile, Title: "Big ISO (abs)", Risk: "safe", ReDownloadCost: "low", ActionMode: "trash", RecommendedAction: "trash", Explain: "iso abs",
+		},
+		"~/work/<user>/cache": {
+			Path: "~/work/<user>/cache", Title: "Work Cache (redacted)", Risk: "review", ReDownloadCost: "low", ActionMode: "trash", RecommendedAction: "keep", Explain: "cache",
+		},
+		"~/work/alice/cache": {
+			Path: "~/work/alice/cache", Title: "Work Cache (plain)", Risk: "review", ReDownloadCost: "low", ActionMode: "trash", RecommendedAction: "keep", Explain: "cache plain",
+		},
+		"/tmp/huge-dump.bin": {
+			Path: "/tmp/huge-dump.bin", Title: "Tmp Dump (alias)", Risk: "safe", ReDownloadCost: "zero", ActionMode: "trash", RecommendedAction: "trash", Explain: "tmp",
+		},
+		"/private/tmp/huge-dump.bin": {
+			Path: "/private/tmp/huge-dump.bin", Title: "Tmp Dump (canonical)", Risk: "safe", ReDownloadCost: "zero", ActionMode: "trash", RecommendedAction: "trash", Explain: "private tmp",
+		},
+	}
+
+	items := MergeFindings(nil, snap, map[string]int64{}, config.DefaultConfig(), cached)
+	if len(items) != 3 {
+		t.Fatalf("expected exactly 3 deduplicated items, got %d: %+v", len(items), items)
+	}
+	seenIDs := make(map[string]bool, len(items))
+	for _, it := range items {
+		if seenIDs[it.ID] {
+			t.Fatalf("duplicate ReviewItem.ID generated: %s", it.ID)
+		}
+		seenIDs[it.ID] = true
+	}
+
+	// Also test /tmp/huge-dump.bin alone (without /private/tmp entry) resolves cleanly in both MergeFindings and BuildDossier
+	onlyTmpAlias := map[string]Finding{
+		"/tmp/huge-dump.bin": cached["/tmp/huge-dump.bin"],
+	}
+	itemsAlias := MergeFindings(nil, snap, map[string]int64{}, config.DefaultConfig(), onlyTmpAlias)
+	if len(itemsAlias) != 1 || itemsAlias[0].DisplayPath != "/private/tmp/huge-dump.bin" {
+		t.Fatalf("expected /tmp/huge-dump.bin to resolve to /private/tmp/huge-dump.bin, got %+v", itemsAlias)
+	}
+
+	d := BuildDossier(snap, map[string]int64{}, nil, onlyTmpAlias, 10, 200<<20, false)
+	for _, s := range d.Suspects {
+		if s.Path == "/private/tmp/huge-dump.bin" {
+			t.Fatalf("expected /private/tmp/huge-dump.bin to be filtered as cached via /tmp/huge-dump.bin alias")
+		}
+	}
+}
+
+func TestBuildDossierExtraRootsIncludeCustomScanInclude(t *testing.T) {
+	home := "/Users/alice"
+	snap := &snapshot.Snapshot{
+		ID:     "snap-extra",
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: "/Volumes/Data", Phys: 20 << 30, Files: 200, MTime: 1700000000},
+				{Path: "/Volumes/Data/models", Phys: 8 << 30, Files: 15, MTime: 1700000000},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: "/Volumes/Data/weights.gguf", Phys: 5 << 30, MTime: 1700000000},
+			},
+		},
+	}
+
+	// Without extraRoots, /Volumes/Data children are not actionable
+	dWithout := BuildDossier(snap, map[string]int64{}, nil, nil, 10, 200<<20, false)
+	if len(dWithout.Suspects) != 0 {
+		t.Fatalf("expected 0 suspects without extraRoots, got %+v", dWithout.Suspects)
+	}
+
+	// With extraRoots ("/Volumes/Data"), root itself is skipped while its direct child dir and file enter dossier
+	dWith := BuildDossier(snap, map[string]int64{}, nil, nil, 10, 200<<20, false, "/Volumes/Data")
+	if len(dWith.Suspects) != 2 {
+		t.Fatalf("expected 2 suspects under extraRoot /Volumes/Data, got %d: %+v", len(dWith.Suspects), dWith.Suspects)
+	}
+	if dWith.Suspects[0].Path != "/Volumes/Data/models" || dWith.Suspects[0].EntryType != "dir" {
+		t.Fatalf("unexpected suspect[0]: %+v", dWith.Suspects[0])
+	}
+	if dWith.Suspects[1].Path != "/Volumes/Data/weights.gguf" || dWith.Suspects[1].EntryType != "file" {
+		t.Fatalf("unexpected suspect[1]: %+v", dWith.Suspects[1])
+	}
+}
+
+func TestMergeFindingsAndBuildDossierUnderVarFoldersHome(t *testing.T) {
+	home := "/var/folders/xx/yy/T/TestHome"
+	isoPath := filepath.Join(home, "Downloads/ubuntu-24.04.iso")
+	snap := &snapshot.Snapshot{
+		ID:     "snap-var-home",
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			LargeFiles: []scanner.FileEntry{
+				{Path: isoPath, Phys: 4 << 30, MTime: 1700000000},
+			},
+		},
+	}
+	deltas := map[string]int64{
+		isoPath: 1 << 30,
+	}
+	cached := map[string]Finding{
+		"~/Downloads/ubuntu-24.04.iso": {
+			Path:              "~/Downloads/ubuntu-24.04.iso",
+			Title:             "Ubuntu ISO",
+			Category:          "安装包",
+			Risk:              "safe",
+			ReDownloadCost:    "low",
+			ActionMode:        "trash",
+			RecommendedAction: "trash",
+			Explain:           "OS installer ISO",
+		},
+	}
+
+	items := MergeFindings(nil, snap, deltas, config.DefaultConfig(), cached)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 merged item under /var/folders home, got %d: %+v", len(items), items)
+	}
+	if items[0].DisplayPath != "~/Downloads/ubuntu-24.04.iso" || items[0].PhysBytes != 4<<30 || items[0].DeltaBytes != 1<<30 {
+		t.Fatalf("unexpected merged item under /var/folders home: %+v", items[0])
+	}
+
+	// BuildDossier must recognize the cached finding symmetrically
+	d := BuildDossier(snap, deltas, nil, cached, 10, 200<<20, false)
+	if len(d.Suspects) != 0 {
+		t.Fatalf("expected cached file under /var/folders home to be filtered from dossier, got %+v", d.Suspects)
+	}
+}

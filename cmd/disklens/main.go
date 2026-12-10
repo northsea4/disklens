@@ -660,7 +660,7 @@ func newDossierCmd(home string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			dos := dossier.BuildDossier(latest, deltas, covered, cached, topN, minMB*1024*1024, redact)
+			dos := dossier.BuildDossier(latest, deltas, covered, cached, topN, minMB*1024*1024, redact, cfg.ScanInclude...)
 			raw, err := json.MarshalIndent(dos, "", "  ")
 			if err != nil {
 				return err

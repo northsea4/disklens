@@ -143,9 +143,11 @@ func SaveFindings(dataDir string, findings []Finding) error {
 	return nil
 }
 
-// BuildDossier extracts top-N unexplained large directories (excluding already covered
-// rule paths and already-cached findings) with privacy-safe metadata only.
-func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[string]bool, cached map[string]Finding, topN int, minBytes uint64, redact bool) *Dossier {
+// BuildDossier extracts top-N unexplained large directories and standalone large files
+// (excluding already covered rule paths and already-cached findings) with privacy-safe metadata only.
+// Optional extraRoots (e.g., user-configured scan_include paths) are treated as additional
+// container roots so their direct children can enter the dossier.
+func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[string]bool, cached map[string]Finding, topN int, minBytes uint64, redact bool, extraRoots ...string) *Dossier {
 	if topN <= 0 {
 		topN = 25
 	}
@@ -165,6 +167,27 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		filepath.Join(home, "Documents"):                   true,
 		filepath.Join(home, "Downloads"):                   true,
 	}
+	extraParents := make(map[string]bool, len(extraRoots)*2)
+	for _, rawRoot := range extraRoots {
+		trimmed := strings.TrimSpace(rawRoot)
+		if trimmed == "" {
+			continue
+		}
+		expanded := trimmed
+		if expanded == "~" {
+			expanded = home
+		} else if strings.HasPrefix(expanded, "~/") {
+			expanded = filepath.Join(home, expanded[2:])
+		}
+		cleaned := filepath.Clean(expanded)
+		skipRoots[cleaned] = true
+		extraParents[cleaned] = true
+		if norm := normalizeExtraRoot(home, rawRoot); norm != "" && norm != cleaned {
+			skipRoots[norm] = true
+			extraParents[norm] = true
+		}
+	}
+	cachedIndex := buildCachedPathIndex(home, cached)
 
 	// Helper: check if >=70% of dir's bytes are already explained by covered descendants
 	dirPhys := make(map[string]uint64, len(snap.Scan.Dirs))
@@ -216,13 +239,13 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		if d.Phys < minBytes || skipRoots[d.Path] || covered[d.Path] {
 			continue
 		}
-		if !isActionableGranularity(home, d.Path) {
+		if !isActionableGranularity(home, d.Path, extraParents) {
 			continue
 		}
 		if isMostlyCovered(d.Path, d.Phys) {
 			continue
 		}
-		if isCachedPath(home, d.Path, cached) {
+		if isCachedPath(home, d.Path, cachedIndex) {
 			continue
 		}
 		cands = append(cands, candidate{
@@ -237,10 +260,10 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		if f.Phys < minBytes || isCoveredOrAncestorCovered(f.Path, covered) {
 			continue
 		}
-		if !isActionableGranularity(home, f.Path) {
+		if !isActionableGranularity(home, f.Path, extraParents) {
 			continue
 		}
-		if isCachedPath(home, f.Path, cached) {
+		if isCachedPath(home, f.Path, cachedIndex) {
 			continue
 		}
 		cands = append(cands, candidate{
@@ -317,19 +340,87 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 	}
 }
 
-func isCachedPath(home, absPath string, cached map[string]Finding) bool {
+func normalizeMacOSAlias(p string) string {
+	p = filepath.Clean(p)
+	if p == "/tmp" || strings.HasPrefix(p, "/tmp/") {
+		return "/private" + p
+	}
+	if p == "/var" || strings.HasPrefix(p, "/var/") {
+		return "/private" + p
+	}
+	return p
+}
+
+func expandAndNormalizePath(home, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		p = home
+	} else if strings.HasPrefix(p, "~/") {
+		p = filepath.Join(home, p[2:])
+	}
+	return normalizeMacOSAlias(p)
+}
+
+func normalizeExtraRoot(home, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		p = home
+	} else if strings.HasPrefix(p, "~/") {
+		p = filepath.Join(home, p[2:])
+	}
+	cleaned := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return normalizeMacOSAlias(resolved)
+	}
+	return normalizeMacOSAlias(cleaned)
+}
+
+func buildCachedPathIndex(home string, cached map[string]Finding) map[string]bool {
 	if len(cached) == 0 {
+		return nil
+	}
+	idx := make(map[string]bool, len(cached)*3)
+	baseUser := filepath.Base(filepath.Clean(home))
+	hasBaseUser := baseUser != "" && baseUser != "/" && baseUser != "."
+	for raw := range cached {
+		idx[raw] = true
+		norm := expandAndNormalizePath(home, raw)
+		if norm != "" {
+			idx[norm] = true
+			idx[contractHome(home, norm)] = true
+		}
+		if hasBaseUser && strings.Contains(raw, "<user>") {
+			unredacted := strings.ReplaceAll(raw, "<user>", baseUser)
+			uNorm := expandAndNormalizePath(home, unredacted)
+			if uNorm != "" {
+				idx[uNorm] = true
+				idx[contractHome(home, uNorm)] = true
+			}
+		}
+	}
+	return idx
+}
+
+func isCachedPath(home, absPath string, cachedIndex map[string]bool) bool {
+	if len(cachedIndex) == 0 {
 		return false
 	}
-	if _, ok := cached[absPath]; ok {
+	norm := normalizeMacOSAlias(absPath)
+	if cachedIndex[absPath] || cachedIndex[norm] {
 		return true
 	}
-	cPath := contractHome(home, absPath)
-	if _, ok := cached[cPath]; ok {
+	cPath := contractHome(home, norm)
+	if cachedIndex[cPath] {
 		return true
 	}
 	if rPath := redactUsername(home, cPath); rPath != cPath {
-		if _, ok := cached[rPath]; ok {
+		if cachedIndex[rPath] {
 			return true
 		}
 	}
@@ -354,8 +445,11 @@ func isCoveredOrAncestorCovered(p string, covered map[string]bool) bool {
 	return false
 }
 
-func isActionableGranularity(home, p string) bool {
+func isActionableGranularity(home, p string, extraParents map[string]bool) bool {
 	parent := filepath.Dir(p)
+	if extraParents[parent] {
+		return true
+	}
 	actionableParents := map[string]bool{
 		home: true,
 		filepath.Join(home, "Library/Application Support"): true,
@@ -457,22 +551,46 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 	}
 	home := snap.System.HomeDir
 	if len(cached) > 0 {
-		dirMap := make(map[string]scanner.DirEntry, len(snap.Scan.Dirs))
+		dirMap := make(map[string]scanner.DirEntry, len(snap.Scan.Dirs)*2)
 		for _, d := range snap.Scan.Dirs {
 			dirMap[d.Path] = d
 		}
-		fileMap := make(map[string]scanner.FileEntry, len(snap.Scan.LargeFiles))
+		for _, d := range snap.Scan.Dirs {
+			if norm := normalizeMacOSAlias(d.Path); norm != d.Path {
+				if _, exists := dirMap[norm]; !exists {
+					dirMap[norm] = d
+				}
+			}
+		}
+		fileMap := make(map[string]scanner.FileEntry, len(snap.Scan.LargeFiles)*2)
 		for _, lf := range snap.Scan.LargeFiles {
 			fileMap[lf.Path] = lf
 		}
+		for _, lf := range snap.Scan.LargeFiles {
+			if norm := normalizeMacOSAlias(lf.Path); norm != lf.Path {
+				if _, exists := fileMap[norm]; !exists {
+					fileMap[norm] = lf
+				}
+			}
+		}
 
-		idxByPath := make(map[string]int, len(items)*2)
+		idxByPath := make(map[string]int, len(items)*4)
+		seenIDs := make(map[string]bool, len(items)+len(cached))
+		registerIdx := func(p string, idx int) {
+			if p == "" {
+				return
+			}
+			idxByPath[p] = idx
+			if norm := expandAndNormalizePath(home, p); norm != "" {
+				idxByPath[norm] = idx
+				idxByPath[contractHome(home, norm)] = idx
+			}
+		}
 		for i, it := range items {
-			idxByPath[it.DisplayPath] = i
-			idxByPath[contractHome(home, it.DisplayPath)] = i
+			seenIDs[it.ID] = true
+			registerIdx(it.DisplayPath, i)
 			for _, p := range it.Paths {
-				idxByPath[p] = i
-				idxByPath[contractHome(home, p)] = i
+				registerIdx(p, i)
 			}
 		}
 
@@ -482,33 +600,59 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 		}
 		sort.Strings(paths)
 
-		lookupMetrics := func(candidateAbs string) (phys uint64, files uint64, mtime int64, ok bool) {
+		lookupMetrics := func(candidateAbs string) (phys uint64, files uint64, mtime int64, matchedAbs string, ok bool) {
 			if d, found := dirMap[candidateAbs]; found && d.Phys > 0 {
-				return d.Phys, d.Files, d.MTime, true
+				return d.Phys, d.Files, d.MTime, d.Path, true
 			}
 			if lf, found := fileMap[candidateAbs]; found && lf.Phys > 0 {
-				return lf.Phys, 1, lf.MTime, true
+				return lf.Phys, 1, lf.MTime, lf.Path, true
 			}
-			return 0, 0, 0, false
+			norm := normalizeMacOSAlias(candidateAbs)
+			if norm != candidateAbs {
+				if d, found := dirMap[norm]; found && d.Phys > 0 {
+					return d.Phys, d.Files, d.MTime, d.Path, true
+				}
+				if lf, found := fileMap[norm]; found && lf.Phys > 0 {
+					return lf.Phys, 1, lf.MTime, lf.Path, true
+				}
+			}
+			return 0, 0, 0, "", false
+		}
+
+		findExistingIdx := func(raw string) (int, bool) {
+			if idx, ok := idxByPath[raw]; ok {
+				return idx, true
+			}
+			if norm := expandAndNormalizePath(home, raw); norm != "" {
+				if idx, ok := idxByPath[norm]; ok {
+					return idx, true
+				}
+				if idx, ok := idxByPath[contractHome(home, norm)]; ok {
+					return idx, true
+				}
+			}
+			if strings.Contains(raw, "<user>") {
+				if baseUser := filepath.Base(filepath.Clean(home)); baseUser != "" && baseUser != "/" && baseUser != "." {
+					unredacted := strings.ReplaceAll(raw, "<user>", baseUser)
+					if idx, ok := idxByPath[unredacted]; ok {
+						return idx, true
+					}
+					if uNorm := expandAndNormalizePath(home, unredacted); uNorm != "" {
+						if idx, ok := idxByPath[uNorm]; ok {
+							return idx, true
+						}
+						if idx, ok := idxByPath[contractHome(home, uNorm)]; ok {
+							return idx, true
+						}
+					}
+				}
+			}
+			return 0, false
 		}
 
 		for _, path := range paths {
 			f := cached[path]
-			lookupKey := contractHome(home, path)
-			idx, exists := idxByPath[path]
-			if !exists {
-				idx, exists = idxByPath[lookupKey]
-			}
-			if !exists && strings.Contains(path, "<user>") {
-				if baseUser := filepath.Base(filepath.Clean(home)); baseUser != "" && baseUser != "/" && baseUser != "." {
-					unredacted := strings.ReplaceAll(path, "<user>", baseUser)
-					idx, exists = idxByPath[unredacted]
-					if !exists {
-						idx, exists = idxByPath[contractHome(home, unredacted)]
-					}
-				}
-			}
-			if exists {
+			if idx, exists := findExistingIdx(path); exists {
 				// Enrich suspected-orphan / generic items with Agent explanation
 				if items[idx].Source == "orphan" {
 					items[idx].Title = f.Title
@@ -525,31 +669,35 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 				}
 				continue
 			}
-			abs := path
-			if strings.HasPrefix(path, "~/") {
-				abs = filepath.Join(home, path[2:])
-			}
-			phys, files, mtime, ok := lookupMetrics(abs)
+			abs := expandAndNormalizePath(home, path)
+			phys, files, mtime, matchedAbs, ok := lookupMetrics(abs)
 			if !ok && strings.Contains(path, "<user>") {
 				if baseUser := filepath.Base(filepath.Clean(home)); baseUser != "" && baseUser != "/" && baseUser != "." {
 					unredacted := strings.ReplaceAll(path, "<user>", baseUser)
-					uAbs := unredacted
-					if strings.HasPrefix(unredacted, "~/") {
-						uAbs = filepath.Join(home, unredacted[2:])
-					}
-					if p2, f2, m2, ok2 := lookupMetrics(uAbs); ok2 {
-						abs = uAbs
-						phys, files, mtime, ok = p2, f2, m2, true
+					uAbs := expandAndNormalizePath(home, unredacted)
+					if p2, f2, m2, mAbs2, ok2 := lookupMetrics(uAbs); ok2 {
+						phys, files, mtime, matchedAbs, ok = p2, f2, m2, mAbs2, true
 					}
 				}
 			}
 			if !ok || phys == 0 {
 				continue
 			}
+			abs = matchedAbs
 			dispPath := contractHome(home, abs)
+			if _, exists := findExistingIdx(abs); exists {
+				continue
+			}
+			if _, exists := findExistingIdx(dispPath); exists {
+				continue
+			}
 			sum := sha256.Sum256([]byte(dispPath))
+			itemID := fmt.Sprintf("agent-%x-%s", sum[:4], strings.ReplaceAll(strings.TrimPrefix(dispPath, "~/"), "/", "_"))
+			if seenIDs[itemID] {
+				continue
+			}
 			it := rules.ReviewItem{
-				ID:             fmt.Sprintf("agent-%x-%s", sum[:4], strings.ReplaceAll(strings.TrimPrefix(dispPath, "~/"), "/", "_")),
+				ID:             itemID,
 				Source:         "agent",
 				Title:          f.Title,
 				Category:       f.Category,
@@ -567,6 +715,10 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			}
 			rules.ApplyIgnore(cfg, home, &it)
 			items = append(items, it)
+			newIdx := len(items) - 1
+			seenIDs[it.ID] = true
+			registerIdx(abs, newIdx)
+			registerIdx(dispPath, newIdx)
 		}
 	}
 

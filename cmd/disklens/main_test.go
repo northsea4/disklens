@@ -13,6 +13,7 @@ import (
 	"github.com/northsea4/disklens/internal/dossier"
 	"github.com/northsea4/disklens/internal/macos"
 	"github.com/northsea4/disklens/internal/plan"
+	"github.com/northsea4/disklens/internal/scanner"
 	"github.com/northsea4/disklens/internal/snapshot"
 )
 
@@ -525,5 +526,93 @@ func TestImportFindingsSingleFilePath(t *testing.T) {
 	}
 	if _, ok := loaded["~/Downloads/ubuntu-24.04.iso"]; !ok {
 		t.Fatalf("expected single file finding to be saved, got keys: %v", loaded)
+	}
+}
+
+func TestDossierCmdIncludesCustomScanIncludeRoots(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(tmp, "home")
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	dataDir := filepath.Join(tmp, "data")
+	customRoot := filepath.Join(tmp, "custom-volume")
+	customSubDir := filepath.Join(customRoot, "big-dataset")
+	customBigFile := filepath.Join(customRoot, "archive.tar")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(customSubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.ScanInclude = []string{customRoot}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	const mb = uint64(1024 * 1024)
+	if _, err := snapshot.Save(dataDir, &snapshot.Snapshot{
+		ID:     "2026-12-11T00-00-00",
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: customRoot, Phys: 800 * mb, Files: 10},
+				{Path: customSubDir, Phys: 500 * mb, Files: 9},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: customBigFile, Phys: 300 * mb},
+			},
+		},
+	}, 5); err != nil {
+		t.Fatal(err)
+	}
+
+	origCfg, origData := flagConfig, flagDataDir
+	defer func() {
+		flagConfig, flagDataDir = origCfg, origData
+	}()
+
+	outFile := filepath.Join(tmp, "dossier.json")
+	root := newRootCmd(home)
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{
+		"--config", cfgPath,
+		"--data-dir", dataDir,
+		"dossier",
+		"--min-mb", "200",
+		"-o", outFile,
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("dossier command failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read dossier output failed: %v", err)
+	}
+	var dos dossier.Dossier
+	if err := json.Unmarshal(raw, &dos); err != nil {
+		t.Fatalf("unmarshal dossier JSON failed: %v\n%s", err, string(raw))
+	}
+
+	foundDir, foundFile := false, false
+	for _, s := range dos.Suspects {
+		if s.Path == customRoot {
+			t.Fatalf("custom scan_include root itself must be skipped in dossier, got %+v", s)
+		}
+		if s.Path == customSubDir && s.EntryType == "dir" {
+			foundDir = true
+		}
+		if s.Path == customBigFile && s.EntryType == "file" {
+			foundFile = true
+		}
+	}
+	if !foundDir || !foundFile {
+		t.Fatalf("expected dossier to include custom scan_include child dir and big file, got suspects: %+v", dos.Suspects)
 	}
 }
