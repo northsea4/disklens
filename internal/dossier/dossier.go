@@ -39,15 +39,16 @@ type FindingsFile struct {
 
 // Suspect is a privacy-safe metadata dossier entry sent to an AI Agent for identification.
 type Suspect struct {
-	Path             string   `json:"path"`
-	PhysGB           float64  `json:"phys_gb"`
-	DeltaGB          float64  `json:"delta_gb"`
-	Files            uint64   `json:"files"`
-	MTime            string   `json:"mtime"`
-	LocalizedName    string   `json:"localized_name,omitempty"`
-	TopChildren      []string `json:"top_children"`
-	MatchedAppsHint  []string `json:"matched_apps_hint,omitempty"`
-	SuspectedOrphan  bool     `json:"suspected_orphan,omitempty"`
+	Path            string   `json:"path"`
+	EntryType       string   `json:"entry_type,omitempty"` // "dir" | "file"
+	PhysGB          float64  `json:"phys_gb"`
+	DeltaGB         float64  `json:"delta_gb"`
+	Files           uint64   `json:"files"`
+	MTime           string   `json:"mtime"`
+	LocalizedName   string   `json:"localized_name,omitempty"`
+	TopChildren     []string `json:"top_children"`
+	MatchedAppsHint []string `json:"matched_apps_hint,omitempty"`
+	SuspectedOrphan bool     `json:"suspected_orphan,omitempty"`
 }
 
 type Dossier struct {
@@ -153,7 +154,7 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 	}
 	home := snap.System.HomeDir
 	skipRoots := map[string]bool{
-		"/": true, "/Applications": true, "/Library": true, "/opt": true, "/private": true, "/private/var": true,
+		"/": true, "/Applications": true, "/Library": true, "/opt": true, "/private": true, "/private/var": true, "/private/tmp": true,
 		home: true,
 		filepath.Join(home, "Library"):                     true,
 		filepath.Join(home, "Library/Application Support"): true,
@@ -201,9 +202,16 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		return float64(cov)/float64(total) >= 0.70
 	}
 
-	// Pick candidate directories at actionable granularity (e.g. direct children of
-	// ~/Library/*, ~, ~/Downloads, ~/Documents, ~/dev/*, /opt/homebrew/Cellar)
-	var cands []scanner.DirEntry
+	// Pick candidate directories and standalone large files at actionable granularity
+	// (e.g. direct children of ~/Library/*, ~, ~/Downloads, ~/Documents, ~/dev/*, /private/tmp, /opt)
+	type candidate struct {
+		path      string
+		phys      uint64
+		files     uint64
+		mtime     int64
+		entryType string
+	}
+	var cands []candidate
 	for _, d := range snap.Scan.Dirs {
 		if d.Phys < minBytes || skipRoots[d.Path] || covered[d.Path] {
 			continue
@@ -214,44 +222,88 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		if isMostlyCovered(d.Path, d.Phys) {
 			continue
 		}
-		cPath := contractHome(home, d.Path)
-		if _, ok := cached[cPath]; ok {
+		if isCachedPath(home, d.Path, cached) {
 			continue
 		}
-		cands = append(cands, d)
+		cands = append(cands, candidate{
+			path:      d.Path,
+			phys:      d.Phys,
+			files:     d.Files,
+			mtime:     d.MTime,
+			entryType: "dir",
+		})
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].Phys > cands[j].Phys })
+	for _, f := range snap.Scan.LargeFiles {
+		if f.Phys < minBytes || isCoveredOrAncestorCovered(f.Path, covered) {
+			continue
+		}
+		if !isActionableGranularity(home, f.Path) {
+			continue
+		}
+		if isCachedPath(home, f.Path, cached) {
+			continue
+		}
+		cands = append(cands, candidate{
+			path:      f.Path,
+			phys:      f.Phys,
+			files:     1,
+			mtime:     f.MTime,
+			entryType: "file",
+		})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].phys != cands[j].phys {
+			return cands[i].phys > cands[j].phys
+		}
+		return cands[i].path < cands[j].path
+	})
 	if len(cands) > topN {
 		cands = cands[:topN]
 	}
 
 	suspects := make([]Suspect, 0, len(cands))
-	for _, d := range cands {
-		rel := contractHome(home, d.Path)
+	for _, c := range cands {
+		rel := contractHome(home, c.path)
 		dispPath := rel
 		if redact {
 			dispPath = redactUsername(home, dispPath)
 		}
-		topChildren := listTopChildren(d.Path, 10)
-		baseName := filepath.Base(d.Path)
+		baseName := filepath.Base(c.path)
+		if c.entryType == "file" {
+			hints := fuzzyMatchApps(baseName, "", snap.System.InstalledApps)
+			suspects = append(suspects, Suspect{
+				Path:            dispPath,
+				EntryType:       "file",
+				PhysGB:          float64(int(float64(c.phys)/(1<<30)*100+0.5)) / 100.0,
+				DeltaGB:         float64(int(float64(deltas[c.path])/(1<<30)*100+0.5)) / 100.0,
+				Files:           1,
+				MTime:           time.Unix(c.mtime, 0).Format("2006-01-02"),
+				TopChildren:     []string{},
+				MatchedAppsHint: hints,
+				SuspectedOrphan: false,
+			})
+			continue
+		}
+		topChildren := listTopChildren(c.path, 10)
 		loc := ""
-		if filepath.Dir(d.Path) == filepath.Join(home, "Library/Containers") {
+		if filepath.Dir(c.path) == filepath.Join(home, "Library/Containers") {
 			loc = snap.System.ContainerNames[baseName]
 			if loc == "" {
-				loc = macos.DisplayName(d.Path)
+				loc = macos.DisplayName(c.path)
 			}
 		}
 		hints := fuzzyMatchApps(baseName, loc, snap.System.InstalledApps)
 		suspects = append(suspects, Suspect{
 			Path:            dispPath,
-			PhysGB:          float64(int(float64(d.Phys)/(1<<30)*100+0.5)) / 100.0,
-			DeltaGB:         float64(int(float64(deltas[d.Path])/(1<<30)*100+0.5)) / 100.0,
-			Files:           d.Files,
-			MTime:           time.Unix(d.MTime, 0).Format("2006-01-02"),
+			EntryType:       "dir",
+			PhysGB:          float64(int(float64(c.phys)/(1<<30)*100+0.5)) / 100.0,
+			DeltaGB:         float64(int(float64(deltas[c.path])/(1<<30)*100+0.5)) / 100.0,
+			Files:           c.files,
+			MTime:           time.Unix(c.mtime, 0).Format("2006-01-02"),
 			LocalizedName:   loc,
 			TopChildren:     topChildren,
 			MatchedAppsHint: hints,
-			SuspectedOrphan: len(hints) == 0 && strings.HasPrefix(d.Path, filepath.Join(home, "Library")+"/"),
+			SuspectedOrphan: len(hints) == 0 && strings.HasPrefix(c.path, filepath.Join(home, "Library")+"/"),
 		})
 	}
 
@@ -261,8 +313,45 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		Redacted:       redact,
 		InstalledCount: len(snap.System.InstalledApps),
 		Suspects:       suspects,
-		Instructions:   "Analyze each suspect directory using only its metadata and return a JSON array of Finding objects for `disklens import-findings`.",
+		Instructions:   "Analyze each suspect directory or large standalone file using only its metadata and return a JSON array of Finding objects for `disklens import-findings`.",
 	}
+}
+
+func isCachedPath(home, absPath string, cached map[string]Finding) bool {
+	if len(cached) == 0 {
+		return false
+	}
+	if _, ok := cached[absPath]; ok {
+		return true
+	}
+	cPath := contractHome(home, absPath)
+	if _, ok := cached[cPath]; ok {
+		return true
+	}
+	if rPath := redactUsername(home, cPath); rPath != cPath {
+		if _, ok := cached[rPath]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func isCoveredOrAncestorCovered(p string, covered map[string]bool) bool {
+	if len(covered) == 0 {
+		return false
+	}
+	cur := filepath.Clean(p)
+	for {
+		if covered[cur] {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return false
 }
 
 func isActionableGranularity(home, p string) bool {
@@ -277,6 +366,7 @@ func isActionableGranularity(home, p string) bool {
 		filepath.Join(home, "Documents"):                   true,
 		"/Applications":                                    true,
 		"/opt":                                             true,
+		"/private/tmp":                                     true,
 	}
 	if actionableParents[parent] {
 		return true
@@ -371,6 +461,10 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 		for _, d := range snap.Scan.Dirs {
 			dirMap[d.Path] = d
 		}
+		fileMap := make(map[string]scanner.FileEntry, len(snap.Scan.LargeFiles))
+		for _, lf := range snap.Scan.LargeFiles {
+			fileMap[lf.Path] = lf
+		}
 
 		idxByPath := make(map[string]int, len(items)*2)
 		for i, it := range items {
@@ -387,6 +481,16 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			paths = append(paths, p)
 		}
 		sort.Strings(paths)
+
+		lookupMetrics := func(candidateAbs string) (phys uint64, files uint64, mtime int64, ok bool) {
+			if d, found := dirMap[candidateAbs]; found && d.Phys > 0 {
+				return d.Phys, d.Files, d.MTime, true
+			}
+			if lf, found := fileMap[candidateAbs]; found && lf.Phys > 0 {
+				return lf.Phys, 1, lf.MTime, true
+			}
+			return 0, 0, 0, false
+		}
 
 		for _, path := range paths {
 			f := cached[path]
@@ -425,21 +529,21 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			if strings.HasPrefix(path, "~/") {
 				abs = filepath.Join(home, path[2:])
 			}
-			d, ok := dirMap[abs]
-			if (!ok || d.Phys == 0) && strings.Contains(path, "<user>") {
+			phys, files, mtime, ok := lookupMetrics(abs)
+			if !ok && strings.Contains(path, "<user>") {
 				if baseUser := filepath.Base(filepath.Clean(home)); baseUser != "" && baseUser != "/" && baseUser != "." {
 					unredacted := strings.ReplaceAll(path, "<user>", baseUser)
+					uAbs := unredacted
 					if strings.HasPrefix(unredacted, "~/") {
-						uAbs := filepath.Join(home, unredacted[2:])
-						if d2, ok2 := dirMap[uAbs]; ok2 {
-							abs = uAbs
-							d = d2
-							ok = true
-						}
+						uAbs = filepath.Join(home, unredacted[2:])
+					}
+					if p2, f2, m2, ok2 := lookupMetrics(uAbs); ok2 {
+						abs = uAbs
+						phys, files, mtime, ok = p2, f2, m2, true
 					}
 				}
 			}
-			if !ok || d.Phys == 0 {
+			if !ok || phys == 0 {
 				continue
 			}
 			dispPath := contractHome(home, abs)
@@ -456,10 +560,10 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 				DisplayPath:    dispPath,
 				Paths:          []string{dispPath},
 				Explain:        f.Explain,
-				PhysBytes:      d.Phys,
+				PhysBytes:      phys,
 				DeltaBytes:     deltas[abs],
-				Files:          d.Files,
-				MTime:          time.Unix(d.MTime, 0).Format("2006-01-02"),
+				Files:          files,
+				MTime:          time.Unix(mtime, 0).Format("2006-01-02"),
 			}
 			rules.ApplyIgnore(cfg, home, &it)
 			items = append(items, it)

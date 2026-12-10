@@ -3,6 +3,7 @@ package dossier
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/northsea4/disklens/internal/config"
@@ -242,5 +243,125 @@ func TestRedactUsernamePreservesStandardFolders(t *testing.T) {
 	})
 	if len(gotItems) != 1 || gotItems[0].DisplayPath != "~/work/alice/cache" {
 		t.Fatalf("expected MergeFindings to resolve <user> back to ~/work/alice/cache, got %+v", gotItems)
+	}
+}
+
+func TestBuildDossierIncludesStandaloneLargeFilesAndPrivateTmp(t *testing.T) {
+	home := "/Users/alice"
+	snap := &snapshot.Snapshot{
+		ID: "snap-1",
+		System: macos.SystemContext{
+			HomeDir: home,
+			InstalledApps: []macos.InstalledApp{
+				{Name: "Docker", BundleID: "com.docker.docker"},
+			},
+		},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: "/private/tmp", Phys: 10 << 30, Files: 50, MTime: 1700000000},
+				{Path: "/private/tmp/build-dir", Phys: 3 << 30, Files: 40, MTime: 1700000000},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: "/private/tmp/huge-dump.bin", Phys: 6 << 30, MTime: 1700000000},
+				{Path: filepath.Join(home, "Downloads/Docker-installer.dmg"), Phys: 4 << 30, MTime: 1700000000},
+				{Path: filepath.Join(home, "Library/Caches/CoveredApp/big.bin"), Phys: 5 << 30, MTime: 1700000000},
+				{Path: filepath.Join(home, "Downloads/cached-file.iso"), Phys: 7 << 30, MTime: 1700000000},
+				{Path: filepath.Join(home, "a/b/c/deep.bin"), Phys: 8 << 30, MTime: 1700000000},
+			},
+		},
+	}
+
+	covered := map[string]bool{
+		filepath.Join(home, "Library/Caches/CoveredApp"): true,
+	}
+	cached := map[string]Finding{
+		"~/Downloads/cached-file.iso": {Path: "~/Downloads/cached-file.iso", Title: "Already Cached"},
+	}
+
+	d := BuildDossier(snap, map[string]int64{}, covered, cached, 10, 200<<20, true)
+	if !strings.Contains(d.Instructions, "file") {
+		t.Fatalf("expected Instructions to mention standalone files, got %q", d.Instructions)
+	}
+	if len(d.Suspects) != 3 {
+		t.Fatalf("expected 3 suspects (huge-dump.bin, Docker-installer.dmg, build-dir), got %d: %+v", len(d.Suspects), d.Suspects)
+	}
+
+	// Verify descending Phys order: 6G file -> 4G file -> 3G dir
+	if d.Suspects[0].Path != "/private/tmp/huge-dump.bin" || d.Suspects[0].EntryType != "file" || d.Suspects[0].Files != 1 {
+		t.Fatalf("unexpected suspect[0]: %+v", d.Suspects[0])
+	}
+	if d.Suspects[0].TopChildren == nil || len(d.Suspects[0].TopChildren) != 0 || d.Suspects[0].SuspectedOrphan {
+		t.Fatalf("expected standalone file suspect to have empty non-nil TopChildren and SuspectedOrphan=false, got %+v", d.Suspects[0])
+	}
+
+	if d.Suspects[1].Path != "~/Downloads/Docker-installer.dmg" || d.Suspects[1].EntryType != "file" || len(d.Suspects[1].MatchedAppsHint) == 0 {
+		t.Fatalf("expected Docker-installer.dmg matched with Docker app hint, got %+v", d.Suspects[1])
+	}
+
+	if d.Suspects[2].Path != "/private/tmp/build-dir" || d.Suspects[2].EntryType != "dir" {
+		t.Fatalf("expected /private/tmp/build-dir as dir suspect, got %+v", d.Suspects[2])
+	}
+}
+
+func TestMergeFindingsSingleFileAndIgnore(t *testing.T) {
+	home := "/Users/alice"
+	tmpFile := "/private/tmp/huge-dump.bin"
+	redactedFile := filepath.Join(home, "Downloads/alice/archive.dmg")
+
+	snap := &snapshot.Snapshot{
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			LargeFiles: []scanner.FileEntry{
+				{Path: tmpFile, Phys: 6 << 30, MTime: 1700000000},
+				{Path: redactedFile, Phys: 3 << 30, MTime: 1700000000},
+			},
+		},
+	}
+	deltas := map[string]int64{
+		tmpFile:      2 << 30,
+		redactedFile: 1 << 30,
+	}
+
+	cfg := config.DefaultConfig()
+	if err := cfg.AddIgnore(config.IgnoreRule{
+		Match:  "/private/tmp/huge-dump.bin",
+		Type:   config.MatchExact,
+		Reason: "keep temporary dump",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cached := map[string]Finding{
+		"/private/tmp/huge-dump.bin": {
+			Path:              "/private/tmp/huge-dump.bin",
+			Title:             "Temporary Huge Dump",
+			Category:          "临时文件",
+			Risk:              "safe",
+			ReDownloadCost:    "zero",
+			ActionMode:        "trash",
+			RecommendedAction: "trash",
+			Explain:           "Temp dump file",
+		},
+		"~/Downloads/<user>/archive.dmg": {
+			Path:              "~/Downloads/<user>/archive.dmg",
+			Title:             "User Archive DMG",
+			Category:          "安装包",
+			Risk:              "review",
+			ReDownloadCost:    "low",
+			ActionMode:        "trash",
+			RecommendedAction: "keep",
+			Explain:           "Installer image",
+		},
+	}
+
+	items := MergeFindings(nil, snap, deltas, cfg, cached)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 merged single-file items, got %d: %+v", len(items), items)
+	}
+	if items[0].DisplayPath != "/private/tmp/huge-dump.bin" || items[0].PhysBytes != 6<<30 || items[0].Files != 1 || items[0].DeltaBytes != 2<<30 || !items[0].Ignored {
+		t.Fatalf("unexpected merged tmpFile item: %+v", items[0])
+	}
+	if items[1].DisplayPath != "~/Downloads/alice/archive.dmg" || items[1].PhysBytes != 3<<30 || items[1].Files != 1 || items[1].DeltaBytes != 1<<30 || items[1].Ignored {
+		t.Fatalf("unexpected merged redactedFile item: %+v", items[1])
 	}
 }
