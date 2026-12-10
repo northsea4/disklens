@@ -260,17 +260,233 @@ func configureChineseCLI(root *cobra.Command) {
 	setHelpFlag(root)
 }
 
+type targetedScanReport struct {
+	GeneratedAt string              `json:"generated_at"`
+	Targets     []string            `json:"targets"`
+	ElapsedMs   float64             `json:"elapsed_ms"`
+	TotalPhys   uint64              `json:"total_phys"`
+	TotalApp    uint64              `json:"total_app"`
+	TotalFiles  uint64              `json:"total_files"`
+	TotalDirs   uint64              `json:"total_dirs"`
+	Errors      uint64              `json:"errors"`
+	TopDirs     []scanner.DirEntry  `json:"top_dirs"`
+	TopFiles    []scanner.FileEntry `json:"top_files"`
+}
+
+func formatBytes(b uint64) string {
+	const (
+		kib = 1024.0
+		mib = 1024.0 * 1024.0
+	)
+	fb := float64(b)
+	switch {
+	case fb >= gib:
+		return fmt.Sprintf("%.2f GiB", fb/gib)
+	case fb >= mib:
+		return fmt.Sprintf("%.2f MiB", fb/mib)
+	case fb >= kib:
+		return fmt.Sprintf("%.1f KiB", fb/kib)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".disklens-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func buildTargetedScanReport(targeted *scanner.TargetedScanResult, topN int) targetedScanReport {
+	targets := make([]string, len(targeted.Targets))
+	copy(targets, targeted.Targets)
+
+	res := targeted.Result
+	if res == nil {
+		res = &scanner.ScanResult{}
+	}
+
+	dirs := make([]scanner.DirEntry, len(res.Dirs))
+	copy(dirs, res.Dirs)
+	sort.Slice(dirs, func(i, j int) bool {
+		if dirs[i].Phys != dirs[j].Phys {
+			return dirs[i].Phys > dirs[j].Phys
+		}
+		return dirs[i].Path < dirs[j].Path
+	})
+	if len(dirs) > topN {
+		dirs = dirs[:topN]
+	}
+
+	files := make([]scanner.FileEntry, len(res.LargeFiles))
+	copy(files, res.LargeFiles)
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].Phys != files[j].Phys {
+			return files[i].Phys > files[j].Phys
+		}
+		return files[i].Path < files[j].Path
+	})
+	if len(files) > topN {
+		files = files[:topN]
+	}
+
+	return targetedScanReport{
+		GeneratedAt: time.Now().Format(time.RFC3339),
+		Targets:     targets,
+		ElapsedMs:   res.ElapsedMs,
+		TotalPhys:   res.TotalPhys,
+		TotalApp:    res.TotalApp,
+		TotalFiles:  res.TotalFiles,
+		TotalDirs:   res.TotalDirs,
+		Errors:      res.Errors,
+		TopDirs:     dirs,
+		TopFiles:    files,
+	}
+}
+
 func newScanCmd(home string) *cobra.Command {
 	var minDirMB, minFileMB uint64
 	var threads int
+	var scanPaths []string
+	var topN int
+	var asJSON bool
+	var outputPath string
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "执行高速只读 APFS 磁盘扫描并保存压缩快照",
+		Short: "执行高速只读 APFS 磁盘扫描（全盘保存压缩快照，或 --path 定向扫描）",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(scanPaths) == 0 {
+				if asJSON || strings.TrimSpace(outputPath) != "" {
+					return fmt.Errorf("--json 与 -o/--output 仅支持配合 --path 定向扫描使用")
+				}
+			} else {
+				if topN <= 0 {
+					return fmt.Errorf("--top 必须大于 0（当前为 %d）", topN)
+				}
+			}
+
 			cfg, err := config.Load(flagConfig)
 			if err != nil {
 				return err
 			}
+
+			// 定向扫描模式：不采集 macOS 系统上下文，不写入 snapshots/，不污染历史基线
+			if len(scanPaths) > 0 {
+				minDirBytes := uint64(1 * 1024 * 1024)
+				if cmd.Flags().Changed("min-dir-mb") {
+					if minDirMB == 0 {
+						minDirBytes = 1
+					} else {
+						minDirBytes = minDirMB * 1024 * 1024
+					}
+				}
+				minFileBytes := uint64(10 * 1024 * 1024)
+				if cmd.Flags().Changed("min-file-mb") {
+					if minFileMB == 0 {
+						minFileBytes = 1
+					} else {
+						minFileBytes = minFileMB * 1024 * 1024
+					}
+				}
+
+				var onProgress func(string)
+				if !asJSON {
+					errOut := cmd.ErrOrStderr()
+					onProgress = func(msg string) { fmt.Fprintln(errOut, "  "+msg) }
+				}
+
+				targetedRes, err := scanner.ScanTargeted(scanner.TargetedScanOptions{
+					HomeDir:      home,
+					Paths:        scanPaths,
+					ScanExcludes: cfg.ScanExclude,
+					MinDirBytes:  minDirBytes,
+					MinFileBytes: minFileBytes,
+					Threads:      threads,
+					OnProgress:   onProgress,
+				})
+				if err != nil {
+					return err
+				}
+
+				report := buildTargetedScanReport(targetedRes, topN)
+				var jsonBytes []byte
+				if asJSON || strings.TrimSpace(outputPath) != "" {
+					raw, err := json.MarshalIndent(report, "", "  ")
+					if err != nil {
+						return err
+					}
+					jsonBytes = append(raw, '\n')
+				}
+				if strings.TrimSpace(outputPath) != "" {
+					if err := writeFileAtomic(outputPath, jsonBytes); err != nil {
+						return fmt.Errorf("写入定向扫描 JSON 报告失败: %w", err)
+					}
+				}
+
+				out := cmd.OutOrStdout()
+				if asJSON {
+					_, err := out.Write(jsonBytes)
+					return err
+				}
+
+				fmt.Fprintf(out, "定向扫描完成（不写入历史快照）\n")
+				fmt.Fprintf(out, "  扫描目标：%s\n", strings.Join(report.Targets, ", "))
+				fmt.Fprintf(out, "  总物理占用：%s（逻辑大小 %s）\n", formatBytes(report.TotalPhys), formatBytes(report.TotalApp))
+				fmt.Fprintf(out, "  文件数：%d · 目录数：%d · 耗时：%.2f 秒 · 错误数：%d\n",
+					report.TotalFiles, report.TotalDirs, report.ElapsedMs/1000.0, report.Errors)
+
+				fmt.Fprintf(out, "\nTop %d 最大子目录：\n", topN)
+				if len(report.TopDirs) == 0 {
+					fmt.Fprintf(out, "  （无超过阈值的子目录）\n")
+				} else {
+					for i, d := range report.TopDirs {
+						fmt.Fprintf(out, "  %2d. %10s  (%d 个文件)  %s\n", i+1, formatBytes(d.Phys), d.Files, d.Path)
+					}
+				}
+
+				fmt.Fprintf(out, "\nTop %d 最大单文件：\n", topN)
+				if len(report.TopFiles) == 0 {
+					fmt.Fprintf(out, "  （无超过阈值的单文件）\n")
+				} else {
+					for i, f := range report.TopFiles {
+						fmt.Fprintf(out, "  %2d. %10s  %s\n", i+1, formatBytes(f.Phys), f.Path)
+					}
+				}
+
+				if strings.TrimSpace(outputPath) != "" {
+					fmt.Fprintf(out, "\nJSON 报告已保存至：%s\n", outputPath)
+				}
+				return nil
+			}
+
 			fmt.Println("正在采集 macOS 系统上下文（完全磁盘访问权限、APFS 本地快照、已装应用、外置卷）...")
 			sysCtx := macos.CollectContext(home)
 			if !sysCtx.FDA.Granted {
@@ -283,6 +499,7 @@ func newScanCmd(home string) *cobra.Command {
 
 			res, err := scanner.ScanMacOS(scanner.SystemScanOptions{
 				HomeDir:      home,
+				ScanIncludes: cfg.ScanInclude,
 				ScanExcludes: cfg.ScanExclude,
 				MinDirBytes:  minDirMB * 1024 * 1024,
 				MinFileBytes: minFileMB * 1024 * 1024,
@@ -325,8 +542,12 @@ func newScanCmd(home string) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().Uint64Var(&minDirMB, "min-dir-mb", 25, "快照中保留的最小目录体积（MiB）")
-	cmd.Flags().Uint64Var(&minFileMB, "min-file-mb", 100, "单独记录的最小大文件体积（MiB）")
+	cmd.Flags().StringArrayVar(&scanPaths, "path", nil, "定向扫描指定目录（可重复传入；仅输出结果，不写入历史快照）")
+	cmd.Flags().IntVar(&topN, "top", 20, "定向扫描时展示的 Top 目录与 Top 单文件条数")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "定向扫描时以纯 JSON 格式输出至标准输出（需配合 --path）")
+	cmd.Flags().StringVarP(&outputPath, "output", "o", "", "定向扫描时将 JSON 报告写入指定文件（需配合 --path）")
+	cmd.Flags().Uint64Var(&minDirMB, "min-dir-mb", 25, "快照中保留的最小目录体积（MiB；定向扫描默认 1 MiB）")
+	cmd.Flags().Uint64Var(&minFileMB, "min-file-mb", 100, "单独记录的最小大文件体积（MiB；定向扫描默认 10 MiB）")
 	cmd.Flags().IntVar(&threads, "threads", 12, "并发扫描工作线程数")
 	return cmd
 }
@@ -532,27 +753,32 @@ func newIgnoreCmd() *cobra.Command {
 
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "列出所有审核忽略与扫描跳过规则",
+		Short: "列出所有审核忽略、扫描跳过与额外扫描路径规则",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(flagConfig)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("配置文件：%s\n\n审核忽略规则（%d 条）：\n", flagConfig, len(cfg.Ignore))
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "配置文件：%s\n\n审核忽略规则（%d 条）：\n", flagConfig, len(cfg.Ignore))
 			sort.Slice(cfg.Ignore, func(i, j int) bool { return cfg.Ignore[i].Match < cfg.Ignore[j].Match })
 			for _, r := range cfg.Ignore {
-				fmt.Printf("  [%s] %s", formatIgnoreTypeLabel(r.Type), r.Match)
+				fmt.Fprintf(out, "  [%s] %s", formatIgnoreTypeLabel(r.Type), r.Match)
 				if r.Reason != "" {
-					fmt.Printf(" — %s", r.Reason)
+					fmt.Fprintf(out, " — %s", r.Reason)
 				}
 				if r.WarnAboveGB > 0 || r.WarnGrowthGB > 0 {
-					fmt.Printf("（唤醒阈值：>%.1fG / +%.1fG）", r.WarnAboveGB, r.WarnGrowthGB)
+					fmt.Fprintf(out, "（唤醒阈值：>%.1fG / +%.1fG）", r.WarnAboveGB, r.WarnGrowthGB)
 				}
-				fmt.Println()
+				fmt.Fprintln(out)
 			}
-			fmt.Printf("\n扫描跳过路径（%d 条）：\n", len(cfg.ScanExclude))
+			fmt.Fprintf(out, "\n扫描跳过路径（%d 条）：\n", len(cfg.ScanExclude))
 			for _, p := range cfg.ScanExclude {
-				fmt.Printf("  - %s\n", p)
+				fmt.Fprintf(out, "  - %s\n", p)
+			}
+			fmt.Fprintf(out, "\n额外扫描路径（scan_include，%d 条）：\n", len(cfg.ScanInclude))
+			for _, p := range cfg.ScanInclude {
+				fmt.Fprintf(out, "  - %s\n", p)
 			}
 			return nil
 		},

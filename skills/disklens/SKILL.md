@@ -30,16 +30,22 @@ command -v disklens && disklens --version
 disklens scan
 disklens status
 ```
+- **默认扫描范围与红线**：全盘 `disklens scan` 默认扫描 8 个 macOS 标准根（`/Applications`、`/Library`、`/opt`、`/private/var`、`/private/tmp`、`/Users/Shared`、`~`、`~/Library`）以及 `config.yaml` 中配置的 `scan_include` 额外扫描路径（可用 `disklens ignore list` 查看，亦可在 Web 看板管理）。`/private/tmp` 等系统根目录本身受红线保护，禁止整根清理，仅可针对其内部具体无害子项评估。
+- **即时定向扫描（不写快照）**：若只想快速透视某个特定目录而不污染全盘快照与历史增长基线，使用：
+  ```bash
+  disklens scan --path <dir> [--path <dir2>] [--top 20] [--json] [-o /tmp/report.json]
+  ```
+  定向模式绝不写入 `snapshots/`，且默认采用更细粒度阈值（目录 `1 MiB` / 单文件 `10 MiB`），适合 AI 随时用 `--json` 获取结构化结果。
 - **完成判据**：成功输出最新 **Snapshot** ID、SSD 占用与剩余空间、以及 Top 待审候选摘要。若提示 FDA（Full Disk Access）未完整授予，先提醒用户在系统设置中为终端开启「完全磁盘访问权限」后再继续，避免漏扫 `~/Library`。
 
 ### 第 2 步：导出脱敏取证包（Dossier）
 ```bash
 disklens dossier --top 25 --min-mb 200 --redact -o /tmp/disklens-dossier.json
 ```
-- **完成判据**：获得 `/tmp/disklens-dossier.json`，其中仅包含未被内置规则和既有 `findings.json` 覆盖的不明大户元数据（`path`、`phys_gb`、`delta_gb`、`files`、`mtime`、`localized_name`、`top_children`、`matched_apps_hint`、`suspected_orphan`）。
+- **完成判据**：获得 `/tmp/disklens-dossier.json`，其中仅包含未被内置规则和既有 `findings.json` 覆盖的不明大目录及直属超大单文件（目录默认为 `entry_type: "dir"`，直属超大单文件标记为 `entry_type: "file"`），包含 `path`、`entry_type`、`phys_gb`、`delta_gb`、`files`、`mtime`、`localized_name`、`top_children`、`matched_apps_hint`、`suspected_orphan` 等脱敏元数据。
 
 ### 第 3 步：语义取证并回写 `findings.json`
-逐条阅读 `suspects`，结合 `top_children`、`localized_name`、`matched_apps_hint` 与 `suspected_orphan` 推断目录归属与风险，生成 JSON 数组（如 `/tmp/disklens-findings.json`）并导入：
+逐条阅读 `suspects`（包含大目录与 `entry_type: "file"` 的直属超大单文件），结合 `top_children`、`localized_name`、`matched_apps_hint` 与 `suspected_orphan` 推断归属与风险，生成 JSON 数组（如 `/tmp/disklens-findings.json`，`path` 可为目录路径或单文件路径）并导入：
 ```bash
 disklens import-findings /tmp/disklens-findings.json
 ```

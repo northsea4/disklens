@@ -6,11 +6,11 @@
 
 ## 核心特性
 
-- **高速精准扫描**：基于 macOS 原生 `getattrlistbulk()` 多线程扫描，按 APFS 真实物理块占用统计，自动去重硬链接并严防跨挂载误扫。
-- **内置规则 + AI 语义取证**：内置重下成本分层（`zero` / `low` / `high` / `irreplaceable`）与保护白名单；未命中的大体积目录可导出脱敏取证包（`dossier`），交由任意 AI Agent 分析并回写结论。
-- **排除不失明 & 趋势追踪**：`Review Ignore` 隐藏已审目录但继续统计真实体积，支持膨胀唤醒阈值（Bloat Watchdog）；每次扫描保存压缩快照并自动计算体积增长（Growth Delta）。
-- **内置 Web 审核看板 & 手机扫码**：单二进制内嵌 Web 界面，支持 `--lan` 生成一次性随机令牌与终端二维码手机审批；看板仅生成清理计划，无任何删除接口。
-- **事务级安全执行**：默认 `--dry-run` 只读预演；内置红线路径与防符号链接穿透拦截；支持外置盘无损冷备（exFAT 自动 BSD `tar` 归档 + SHA-256 校验 + 一键 `restore.sh`）、标准废纸篓移除（支持 Finder「放回原处」）及官方 CLI 白名单直清。
+- **高速精准扫描**：基于 macOS 原生 `getattrlistbulk()` 多线程扫描，按 APFS 真实物理块占用统计，自动去重硬链接并严防跨挂载误扫；全盘模式默认扫描 8 个标准根（`/Applications`、`/Library`、`/opt`、`/private/var`、`/private/tmp`、`/Users/Shared`、`~`、`~/Library`），并支持 `scan_include` 自定义额外扫描路径与 `--path` 即时定向扫描。
+- **内置规则 + AI 语义取证**：内置重下成本分层（`zero` / `low` / `high` / `irreplaceable`）与保护白名单；未命中的大体积目录及直属超大单文件（`entry_type: "file"`）均可导出脱敏取证包（`dossier`），交由任意 AI Agent 分析并回写结论。
+- **排除不失明 & 趋势追踪**：`Review Ignore` 隐藏已审目录但继续统计真实体积，支持膨胀唤醒阈值（Bloat Watchdog）；每次全盘扫描保存压缩快照并自动计算体积增长（Growth Delta）。
+- **内置 Web 审核看板 & 手机扫码**：单二进制内嵌 Web 界面，支持 `--lan` 生成一次性随机令牌与终端二维码手机审批；看板可管理审核忽略与自定义额外扫描路径（`scan_include`），且仅生成清理计划，无任何删除接口。
+- **事务级安全执行**：默认 `--dry-run` 只读预演；内置红线路径（含 `/System`、`/usr`、`/private/tmp` 根目录本身及 `~/.ssh` 等敏感路径）与防符号链接穿透拦截；支持外置盘无损冷备（exFAT 自动 BSD `tar` 归档 + SHA-256 校验 + 一键 `restore.sh`）、标准废纸篓移除（支持 Finder「放回原处」）及官方 CLI 白名单直清。
 
 ## 安装
 
@@ -37,13 +37,21 @@ disklens --version
 ### 1. 只读扫描并查看现状
 
 ```bash
+# 全盘扫描（默认覆盖 8 个标准根 + config.yaml 中的 scan_include）并保存压缩历史快照
 disklens scan
 disklens status
+
+# 即时定向扫描指定目录（可重复传 --path；仅输出 Top 目录/单文件摘要或 JSON，绝不写入 snapshots/）
+disklens scan --path /private/tmp --path ~/Downloads --top 20
+disklens scan --path ~/Downloads --json
+disklens scan --path ~/Downloads -o /tmp/downloads-scan.json
 ```
+
+> **说明**：全盘扫描默认覆盖 `/Applications`、`/Library`、`/opt`、`/private/var`、`/private/tmp`、`/Users/Shared`、`~`（不含 `Library`）与 `~/Library` 共 8 个根（`/private/tmp` 等系统根目录本身受红线保护，仅允许清理其内部具体无害条目）；如需持续纳入其他目录，可在 `~/.config/disklens/config.yaml` 中配置 `scan_include`，或在 Web 看板设置中添加，并通过 `disklens ignore list` 查看。定向扫描（`--path`）默认采用更细粒度阈值（`1 MiB` 目录 / `10 MiB` 单文件），且不会写入历史快照或污染增长基线。
 
 ### 2. 导出脱敏取证包并回写 AI 结论（可选）
 
-将未被内置规则覆盖的不明大户脱敏导出，交由 AI Agent 识别后导入结论：
+将未被内置规则覆盖的不明大目录及直属超大单文件（`entry_type: "file"`）脱敏导出，交由 AI Agent 识别后导入结论：
 
 ```bash
 disklens dossier --top 25 --min-mb 200 --redact -o /tmp/dossier.json
@@ -85,12 +93,13 @@ disklens apply --apply
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `disklens scan` | 只读扫描磁盘并保存压缩历史快照 |
+| `disklens scan` | 全盘只读扫描（8 个默认根 + `scan_include`）并保存压缩历史快照 |
+| `disklens scan --path <dir> [--top 20] [--json] [-o <file>]` | 即时定向扫描指定目录（可重复 `--path`），输出 Top 目录/单文件摘要或 JSON，不写快照 |
 | `disklens status` | 查看最新快照概览、空间变化与待审大户 |
-| `disklens dossier` | 导出未覆盖大户的脱敏取证包供 AI Agent 分析 |
-| `disklens import-findings <file>` | 导入 AI Agent 生成的语义取证结论 |
-| `disklens ignore <add\|list\|rm>` | 管理审核忽略规则与膨胀唤醒阈值 |
-| `disklens serve [--lan] [--port 8765]` | 启动内置 Web 审核看板（只读审核并保存计划） |
+| `disklens dossier` | 导出未覆盖大目录及直属超大单文件（`entry_type: "file"`）的脱敏取证包供 AI Agent 分析 |
+| `disklens import-findings <file>` | 导入 AI Agent 生成的语义取证结论（支持目录与单文件路径） |
+| `disklens ignore <add\|list\|rm>` | 管理审核忽略规则、膨胀唤醒阈值，并可通过 `list` 查看 `scan_exclude` 与 `scan_include` |
+| `disklens serve [--lan] [--port 8765]` | 启动内置 Web 审核看板（管理审核忽略与 `scan_include`，只读审核并保存计划） |
 | `disklens apply [plan.json] [--apply]` | 预演校验或安全执行已保存的清理计划 |
 
 运行 `disklens --help` 或 `disklens <命令> --help` 查看完整参数。

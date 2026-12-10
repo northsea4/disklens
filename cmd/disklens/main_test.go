@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -210,5 +211,319 @@ func TestResolveBuildMeta(t *testing.T) {
 	got = resolveBuildMeta("dev", "none", "unknown", &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}})
 	if s := formatVersionString(got); s != "dev" {
 		t.Fatalf("expected plain dev fallback, got %q", s)
+	}
+}
+
+func writeNonZeroFile(t *testing.T, path string, size int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.Repeat([]byte("x"), size), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScanTargetedHumanJSONAndOutputNoSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	dataDir := filepath.Join(tmp, "data")
+	target := filepath.Join(tmp, "work")
+
+	writeNonZeroFile(t, filepath.Join(target, "sub-big", "huge.bin"), 256*1024)
+	writeNonZeroFile(t, filepath.Join(target, "sub-small", "small.bin"), 32*1024)
+
+	if err := config.Save(cfgPath, config.DefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+
+	origCfg, origData := flagConfig, flagDataDir
+	defer func() {
+		flagConfig, flagDataDir = origCfg, origData
+	}()
+
+	// 1. Human-readable output + -o file (no snapshot written)
+	outFile := filepath.Join(tmp, "reports", "targeted.json")
+	root := newRootCmd(tmp)
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{
+		"--config", cfgPath,
+		"--data-dir", dataDir,
+		"scan",
+		"--path", target,
+		"--min-dir-mb", "0",
+		"--min-file-mb", "0",
+		"--top", "5",
+		"-o", outFile,
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("scan --path failed: %v\nstderr: %s", err, stderr.String())
+	}
+
+	// Verify snapshots/ directory was NEVER created
+	if _, err := os.Stat(filepath.Join(dataDir, "snapshots")); !os.IsNotExist(err) {
+		t.Fatalf("targeted scan must not create snapshots directory, got err=%v", err)
+	}
+
+	text := stdout.String()
+	for _, want := range []string{"定向扫描完成", "扫描目标", "总物理占用", "Top 5 最大子目录", "Top 5 最大单文件", "sub-big", "huge.bin", outFile} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected human output to contain %q, got:\n%s", want, text)
+		}
+	}
+
+	// Verify -o output file is valid JSON
+	rawFile, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("failed to read -o file: %v", err)
+	}
+	var fileRep targetedScanReport
+	if err := json.Unmarshal(rawFile, &fileRep); err != nil {
+		t.Fatalf("invalid JSON in -o file: %v\n%s", err, string(rawFile))
+	}
+	if fileRep.TotalFiles < 2 || len(fileRep.TopDirs) == 0 || len(fileRep.TopFiles) == 0 {
+		t.Fatalf("unexpected targeted report from -o: %+v", fileRep)
+	}
+	if !strings.HasSuffix(fileRep.TopFiles[0].Path, "huge.bin") {
+		t.Fatalf("expected huge.bin to be top file, got %+v", fileRep.TopFiles)
+	}
+
+	// 2. Pure --json stdout output (no noise text)
+	stdout.Reset()
+	stderr.Reset()
+	rootJSON := newRootCmd(tmp)
+	rootJSON.SetOut(&stdout)
+	rootJSON.SetErr(&stderr)
+	rootJSON.SetArgs([]string{
+		"--config", cfgPath,
+		"--data-dir", dataDir,
+		"scan",
+		"--path", target,
+		"--min-dir-mb", "0",
+		"--min-file-mb", "0",
+		"--top", "1",
+		"--json",
+	})
+	if err := rootJSON.Execute(); err != nil {
+		t.Fatalf("scan --path --json failed: %v", err)
+	}
+	var jsonRep targetedScanReport
+	if err := json.Unmarshal(stdout.Bytes(), &jsonRep); err != nil {
+		t.Fatalf("stdout with --json must be pure valid JSON, got error %v:\n%s", err, stdout.String())
+	}
+	if len(jsonRep.TopDirs) != 1 || len(jsonRep.TopFiles) != 1 {
+		t.Fatalf("expected --top 1 to truncate dirs/files to 1, got dirs=%d files=%d", len(jsonRep.TopDirs), len(jsonRep.TopFiles))
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "snapshots")); !os.IsNotExist(err) {
+		t.Fatalf("targeted --json scan must not create snapshots directory")
+	}
+}
+
+func TestScanTargetedMultiPathCommaSymlinkAndParentChildPruning(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	dataDir := filepath.Join(tmp, "data")
+
+	parentDir := filepath.Join(tmp, "parent")
+	childDir := filepath.Join(parentDir, "child")
+	commaDir := filepath.Join(tmp, "dir,with,comma")
+	symlinkDir := filepath.Join(tmp, "parent-link")
+
+	writeNonZeroFile(t, filepath.Join(childDir, "a.bin"), 64*1024)
+	writeNonZeroFile(t, filepath.Join(commaDir, "b.bin"), 64*1024)
+	if err := os.Symlink(parentDir, symlinkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := config.Save(cfgPath, config.DefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+
+	origCfg, origData := flagConfig, flagDataDir
+	defer func() {
+		flagConfig, flagDataDir = origCfg, origData
+	}()
+
+	root := newRootCmd(tmp)
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{
+		"--config", cfgPath,
+		"--data-dir", dataDir,
+		"scan",
+		"--path", parentDir,
+		"--path", childDir,
+		"--path", symlinkDir,
+		"--path", commaDir,
+		"--min-dir-mb", "0",
+		"--min-file-mb", "0",
+		"--json",
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("multi-path targeted scan failed: %v\nstderr: %s", err, stderr.String())
+	}
+
+	var rep targetedScanReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("invalid JSON output: %v\n%s", err, stdout.String())
+	}
+	if len(rep.Targets) != 2 {
+		t.Fatalf("expected 2 deduplicated/pruned targets (parent + commaDir), got %d: %v", len(rep.Targets), rep.Targets)
+	}
+	if rep.TotalFiles != 2 {
+		t.Fatalf("expected exactly 2 files without double-counting child/symlink, got %d", rep.TotalFiles)
+	}
+}
+
+func TestScanTargetedExplicitTargetOverridesScanExclude(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	dataDir := filepath.Join(tmp, "data")
+
+	target := filepath.Join(tmp, "excluded-root")
+	keptFile := filepath.Join(target, "kept.bin")
+	excludedSub := filepath.Join(target, "skip-me")
+	skippedFile := filepath.Join(excludedSub, "skip.bin")
+
+	writeNonZeroFile(t, keptFile, 128*1024)
+	writeNonZeroFile(t, skippedFile, 128*1024)
+
+	cfg := config.DefaultConfig()
+	cfg.ScanExclude = []string{target, excludedSub}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	origCfg, origData := flagConfig, flagDataDir
+	defer func() {
+		flagConfig, flagDataDir = origCfg, origData
+	}()
+
+	root := newRootCmd(tmp)
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{
+		"--config", cfgPath,
+		"--data-dir", dataDir,
+		"scan",
+		"--path", target,
+		"--min-dir-mb", "0",
+		"--min-file-mb", "0",
+		"--json",
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("targeted scan with scan_exclude failed: %v", err)
+	}
+
+	var rep targetedScanReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("invalid JSON output: %v\n%s", err, stdout.String())
+	}
+	if rep.TotalFiles != 1 {
+		t.Fatalf("expected explicit target to be scanned (1 file) while excluded subdir is skipped, got TotalFiles=%d, files=%+v", rep.TotalFiles, rep.TopFiles)
+	}
+	if len(rep.TopFiles) != 1 || !strings.HasSuffix(rep.TopFiles[0].Path, "kept.bin") {
+		t.Fatalf("expected only kept.bin to be reported, got %+v", rep.TopFiles)
+	}
+}
+
+func TestScanFlagValidation(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	if err := config.Save(cfgPath, config.DefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+
+	origCfg, origData := flagConfig, flagDataDir
+	defer func() {
+		flagConfig, flagDataDir = origCfg, origData
+	}()
+
+	cases := [][]string{
+		{"--config", cfgPath, "scan", "--json"},
+		{"--config", cfgPath, "scan", "-o", filepath.Join(tmp, "out.json")},
+		{"--config", cfgPath, "scan", "--output", filepath.Join(tmp, "out.json")},
+		{"--config", cfgPath, "scan", "--path", tmp, "--top", "0"},
+		{"--config", cfgPath, "scan", "--path", tmp, "--top", "-3"},
+	}
+	for _, args := range cases {
+		root := newRootCmd(tmp)
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		root.SetArgs(args)
+		if err := root.Execute(); err == nil {
+			t.Fatalf("expected error for args %v, got nil", args)
+		}
+	}
+}
+
+func TestIgnoreListDisplaysScanInclude(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	cfg := config.DefaultConfig()
+	cfg.ScanInclude = []string{"/opt/custom-data", "~/Workspace/archive"}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	origCfg := flagConfig
+	defer func() { flagConfig = origCfg }()
+
+	root := newRootCmd(tmp)
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--config", cfgPath, "ignore", "list"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("ignore list failed: %v", err)
+	}
+	text := out.String()
+	for _, want := range []string{"额外扫描路径", "scan_include", "/opt/custom-data", "~/Workspace/archive"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected ignore list output to contain %q, got:\n%s", want, text)
+		}
+	}
+}
+
+func TestImportFindingsSingleFilePath(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	findingsFile := filepath.Join(tmp, "single-file-finding.json")
+	payload := `[
+  {
+    "path": "~/Downloads/ubuntu-24.04.iso",
+    "title": "Ubuntu 安装镜像",
+    "owner_app": "Browser",
+    "category": "下载安装包",
+    "risk": "safe",
+    "re_download_cost": "low",
+    "action_mode": "trash",
+    "recommended_action": "trash",
+    "explain": "可重新下载的操作系统 ISO 镜像单文件"
+  }
+]`
+	if err := os.WriteFile(findingsFile, []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origData := flagDataDir
+	defer func() { flagDataDir = origData }()
+	flagDataDir = dataDir
+
+	cmd := newImportFindingsCmd()
+	if err := cmd.RunE(cmd, []string{findingsFile}); err != nil {
+		t.Fatalf("import-findings failed on single file path: %v", err)
+	}
+	loaded, err := dossier.LoadFindings(dataDir)
+	if err != nil {
+		t.Fatalf("LoadFindings failed: %v", err)
+	}
+	if _, ok := loaded["~/Downloads/ubuntu-24.04.iso"]; !ok {
+		t.Fatalf("expected single file finding to be saved, got keys: %v", loaded)
 	}
 }
