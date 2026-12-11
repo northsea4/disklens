@@ -685,3 +685,111 @@ func TestSuppressReviewCoversDossierAndHidesReviewCard(t *testing.T) {
 		t.Fatalf("expected only ~/dev/visible/cache in ReviewItems (suppressed items hidden), got %+v", merged)
 	}
 }
+
+func TestSuppressReviewAliasOrderIndependence(t *testing.T) {
+	home := "/Users/alice"
+	sdkPath := filepath.Join(home, "dev/local-toolchain/sdk")
+	tmpFile := "/private/tmp/huge-dump.bin"
+	workDir := filepath.Join(home, "work/alice/cache")
+	vendorPath := filepath.Join(home, "Library/Application Support/VendorAlias")
+
+	snap := &snapshot.Snapshot{
+		ID:     "snap-alias-suppress",
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: sdkPath, Phys: 4 << 30, Files: 200, MTime: 1700000000},
+				{Path: workDir, Phys: 3 << 30, Files: 100, MTime: 1700000000},
+				{Path: vendorPath, Phys: 2 << 30, Files: 80, MTime: 1700000000},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: tmpFile, Phys: 5 << 30, MTime: 1700000000},
+			},
+		},
+	}
+
+	makeBase := func() []rules.ReviewItem {
+		return []rules.ReviewItem{
+			{
+				ID:             "orphan-vendor-alias",
+				RuleID:         "suspected-orphan",
+				Source:         "orphan",
+				Title:          "疑似卸载残留: VendorAlias",
+				DisplayPath:    "~/Library/Application Support/VendorAlias",
+				Paths:          []string{"~/Library/Application Support/VendorAlias"},
+				PhysBytes:      2 << 30,
+				ReDownloadCost: "high",
+				Risk:           "review",
+				ActionMode:     "backup_recommended",
+				DefaultAction:  "keep",
+			},
+		}
+	}
+
+	// Order A: ASCII-earlier key has SuppressReview=true, later alias has SuppressReview=false
+	cachedA := map[string]Finding{
+		sdkPath: {
+			Path: sdkPath, Title: "SDK (abs suppressed)", Risk: "review", SuppressReview: true,
+		},
+		"~/dev/local-toolchain/sdk": {
+			Path: "~/dev/local-toolchain/sdk", Title: "SDK (tilde legacy)", Risk: "review", SuppressReview: false,
+		},
+		"/private/tmp/huge-dump.bin": {
+			Path: "/private/tmp/huge-dump.bin", Title: "Tmp (canonical suppressed)", Risk: "review", SuppressReview: true,
+		},
+		"/tmp/huge-dump.bin": {
+			Path: "/tmp/huge-dump.bin", Title: "Tmp (alias legacy)", Risk: "review", SuppressReview: false,
+		},
+		"~/work/<user>/cache": {
+			Path: "~/work/<user>/cache", Title: "Work (redacted suppressed)", Risk: "review", SuppressReview: true,
+		},
+		"~/work/alice/cache": {
+			Path: "~/work/alice/cache", Title: "Work (plain legacy)", Risk: "review", SuppressReview: false,
+		},
+		vendorPath: {
+			Path: vendorPath, Title: "Vendor (abs suppressed)", Risk: "review", SuppressReview: true,
+		},
+		"~/Library/Application Support/VendorAlias": {
+			Path: "~/Library/Application Support/VendorAlias", Title: "Vendor (tilde legacy)", Risk: "review", SuppressReview: false,
+		},
+	}
+
+	// Order B (reversed): ASCII-earlier key has SuppressReview=false, later alias has SuppressReview=true
+	cachedB := map[string]Finding{
+		sdkPath: {
+			Path: sdkPath, Title: "SDK (abs legacy)", Risk: "review", SuppressReview: false,
+		},
+		"~/dev/local-toolchain/sdk": {
+			Path: "~/dev/local-toolchain/sdk", Title: "SDK (tilde suppressed)", Risk: "review", SuppressReview: true,
+		},
+		"/private/tmp/huge-dump.bin": {
+			Path: "/private/tmp/huge-dump.bin", Title: "Tmp (canonical legacy)", Risk: "review", SuppressReview: false,
+		},
+		"/tmp/huge-dump.bin": {
+			Path: "/tmp/huge-dump.bin", Title: "Tmp (alias suppressed)", Risk: "review", SuppressReview: true,
+		},
+		"~/work/<user>/cache": {
+			Path: "~/work/<user>/cache", Title: "Work (redacted legacy)", Risk: "review", SuppressReview: false,
+		},
+		"~/work/alice/cache": {
+			Path: "~/work/alice/cache", Title: "Work (plain suppressed)", Risk: "review", SuppressReview: true,
+		},
+		vendorPath: {
+			Path: vendorPath, Title: "Vendor (abs legacy)", Risk: "review", SuppressReview: false,
+		},
+		"~/Library/Application Support/VendorAlias": {
+			Path: "~/Library/Application Support/VendorAlias", Title: "Vendor (tilde suppressed)", Risk: "review", SuppressReview: true,
+		},
+	}
+
+	for name, cached := range map[string]map[string]Finding{"orderA": cachedA, "orderB": cachedB} {
+		merged := MergeFindings(makeBase(), snap, map[string]int64{}, config.DefaultConfig(), cached)
+		if len(merged) != 0 {
+			t.Fatalf("%s: expected 0 review items when any alias has SuppressReview=true, got %+v", name, merged)
+		}
+		d := BuildDossier(snap, map[string]int64{}, nil, cached, 10, 200<<20, false)
+		if len(d.Suspects) != 0 {
+			t.Fatalf("%s: expected 0 dossier suspects for suppressed aliases, got %+v", name, d.Suspects)
+		}
+	}
+}

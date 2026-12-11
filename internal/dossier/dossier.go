@@ -837,14 +837,129 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			return 0, false
 		}
 
+		baseUser := filepath.Base(filepath.Clean(home))
+		hasBaseUser := baseUser != "" && baseUser != "/" && baseUser != "."
+
 		suppressedIdx := make(map[int]bool)
+		suppressedPaths := make(map[string]bool)
+		addSuppressedVariants := func(raw string) {
+			if raw == "" {
+				return
+			}
+			suppressedPaths[raw] = true
+			if rawExp := expandRawHome(home, raw); rawExp != "" {
+				suppressedPaths[rawExp] = true
+				suppressedPaths[contractHome(home, rawExp)] = true
+			}
+			if norm := expandAndNormalizePath(home, raw); norm != "" {
+				suppressedPaths[norm] = true
+				cNorm := contractHome(home, norm)
+				suppressedPaths[cNorm] = true
+				if rNorm := redactUsername(home, cNorm); rNorm != cNorm {
+					suppressedPaths[rNorm] = true
+				}
+			}
+			if hasBaseUser && strings.Contains(raw, "<user>") {
+				unredacted := strings.ReplaceAll(raw, "<user>", baseUser)
+				suppressedPaths[unredacted] = true
+				if rawExp := expandRawHome(home, unredacted); rawExp != "" {
+					suppressedPaths[rawExp] = true
+					suppressedPaths[contractHome(home, rawExp)] = true
+				}
+				if uNorm := expandAndNormalizePath(home, unredacted); uNorm != "" {
+					suppressedPaths[uNorm] = true
+					suppressedPaths[contractHome(home, uNorm)] = true
+				}
+			}
+		}
+		isSuppressedPath := func(raw string) bool {
+			if len(suppressedPaths) == 0 || raw == "" {
+				return false
+			}
+			if suppressedPaths[raw] {
+				return true
+			}
+			if rawExp := expandRawHome(home, raw); rawExp != "" {
+				if suppressedPaths[rawExp] || suppressedPaths[contractHome(home, rawExp)] {
+					return true
+				}
+			}
+			if norm := expandAndNormalizePath(home, raw); norm != "" {
+				cNorm := contractHome(home, norm)
+				if suppressedPaths[norm] || suppressedPaths[cNorm] {
+					return true
+				}
+				if rNorm := redactUsername(home, cNorm); rNorm != cNorm && suppressedPaths[rNorm] {
+					return true
+				}
+			}
+			if hasBaseUser && strings.Contains(raw, "<user>") {
+				unredacted := strings.ReplaceAll(raw, "<user>", baseUser)
+				if suppressedPaths[unredacted] {
+					return true
+				}
+				if rawExp := expandRawHome(home, unredacted); rawExp != "" {
+					if suppressedPaths[rawExp] || suppressedPaths[contractHome(home, rawExp)] {
+						return true
+					}
+				}
+				if uNorm := expandAndNormalizePath(home, unredacted); uNorm != "" {
+					if suppressedPaths[uNorm] || suppressedPaths[contractHome(home, uNorm)] {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		markSuppressedExisting := func(idx int) {
+			if items[idx].Source == "orphan" || items[idx].Source == "agent" {
+				suppressedIdx[idx] = true
+				addSuppressedVariants(items[idx].DisplayPath)
+				for _, p := range items[idx].Paths {
+					addSuppressedVariants(p)
+				}
+			}
+		}
+
+		// Pre-pass: collect all SuppressReview paths across aliases before creating/enriching cards,
+		// so alias ordering (e.g. "/Users/..." vs "~/..." or "/tmp/..." vs "/private/tmp/...") never resurrects a card.
+		for _, path := range paths {
+			if !cached[path].SuppressReview {
+				continue
+			}
+			addSuppressedVariants(path)
+			if idx, exists := findExistingIdx(path); exists {
+				markSuppressedExisting(idx)
+			}
+			abs := expandAndNormalizePath(home, path)
+			_, _, _, matchedAbs, ok := lookupMetrics(abs)
+			if !ok && hasBaseUser && strings.Contains(path, "<user>") {
+				unredacted := strings.ReplaceAll(path, "<user>", baseUser)
+				uAbs := expandAndNormalizePath(home, unredacted)
+				if _, _, _, mAbs2, ok2 := lookupMetrics(uAbs); ok2 {
+					matchedAbs, ok = mAbs2, true
+				}
+			}
+			if ok && matchedAbs != "" {
+				dispPath := contractHome(home, matchedAbs)
+				addSuppressedVariants(matchedAbs)
+				addSuppressedVariants(dispPath)
+				if idx, exists := findExistingIdx(matchedAbs); exists {
+					markSuppressedExisting(idx)
+				}
+				if idx, exists := findExistingIdx(dispPath); exists {
+					markSuppressedExisting(idx)
+				}
+			}
+		}
+
 		for _, path := range paths {
 			f := cached[path]
+			if f.SuppressReview || isSuppressedPath(path) {
+				continue
+			}
 			if idx, exists := findExistingIdx(path); exists {
-				if f.SuppressReview {
-					if items[idx].Source == "orphan" || items[idx].Source == "agent" {
-						suppressedIdx[idx] = true
-					}
+				if suppressedIdx[idx] {
 					continue
 				}
 				// Enrich suspected-orphan / generic items with Agent explanation
@@ -865,13 +980,11 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			}
 			abs := expandAndNormalizePath(home, path)
 			phys, files, mtime, matchedAbs, ok := lookupMetrics(abs)
-			if !ok && strings.Contains(path, "<user>") {
-				if baseUser := filepath.Base(filepath.Clean(home)); baseUser != "" && baseUser != "/" && baseUser != "." {
-					unredacted := strings.ReplaceAll(path, "<user>", baseUser)
-					uAbs := expandAndNormalizePath(home, unredacted)
-					if p2, f2, m2, mAbs2, ok2 := lookupMetrics(uAbs); ok2 {
-						phys, files, mtime, matchedAbs, ok = p2, f2, m2, mAbs2, true
-					}
+			if !ok && hasBaseUser && strings.Contains(path, "<user>") {
+				unredacted := strings.ReplaceAll(path, "<user>", baseUser)
+				uAbs := expandAndNormalizePath(home, unredacted)
+				if p2, f2, m2, mAbs2, ok2 := lookupMetrics(uAbs); ok2 {
+					phys, files, mtime, matchedAbs, ok = p2, f2, m2, mAbs2, true
 				}
 			}
 			if !ok || phys == 0 {
@@ -879,19 +992,13 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			}
 			abs = matchedAbs
 			dispPath := contractHome(home, abs)
-			if idx, exists := findExistingIdx(abs); exists {
-				if f.SuppressReview && (items[idx].Source == "orphan" || items[idx].Source == "agent") {
-					suppressedIdx[idx] = true
-				}
+			if isSuppressedPath(abs) || isSuppressedPath(dispPath) {
 				continue
 			}
-			if idx, exists := findExistingIdx(dispPath); exists {
-				if f.SuppressReview && (items[idx].Source == "orphan" || items[idx].Source == "agent") {
-					suppressedIdx[idx] = true
-				}
+			if _, exists := findExistingIdx(abs); exists {
 				continue
 			}
-			if f.SuppressReview {
+			if _, exists := findExistingIdx(dispPath); exists {
 				continue
 			}
 			sum := sha256.Sum256([]byte(dispPath))

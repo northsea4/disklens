@@ -321,6 +321,10 @@ func writeFileAtomic(path string, data []byte) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -735,19 +739,27 @@ func newImportFindingsCmd() *cobra.Command {
 				return err
 			}
 			out := cmd.OutOrStdout()
+			now := time.Now()
 			if !replace {
-				list := make([]dossier.Finding, 0, len(entries))
-				for _, e := range entries {
-					list = append(list, e.Finding)
+				doc, err := loadFindingsDoc(flagDataDir)
+				if err != nil {
+					return fmt.Errorf("加载现有取证结论失败（拒绝覆盖）: %w", err)
 				}
-				if err := dossier.SaveFindings(flagDataDir, list); err != nil {
+				combined := make([]parsedFindingEntry, 0, len(doc.Entries)+len(entries))
+				combined = append(combined, doc.Entries...)
+				combined = append(combined, entries...)
+				merged, err := deduplicateAndStampFindings(combined, now.Format(time.RFC3339))
+				if err != nil {
 					return err
 				}
-				fmt.Fprintf(out, "已导入 %d 条 Agent 取证结论至 %s\n", len(list), dossier.FindingsPath(flagDataDir))
+				doc.Entries = merged
+				if err := saveFindingsDoc(flagDataDir, doc, now); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "已导入 %d 条 Agent 取证结论至 %s\n", len(entries), dossier.FindingsPath(flagDataDir))
 				return nil
 			}
 
-			now := time.Now()
 			deduped, err := deduplicateAndStampFindings(entries, now.Format(time.RFC3339))
 			if err != nil {
 				return err
@@ -798,17 +810,11 @@ func parseFindingRawEntry(raw json.RawMessage) (parsedFindingEntry, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return parsedFindingEntry{}, err
 	}
-	var extra struct {
-		SuppressReview bool `json:"suppress_review"`
-	}
-	if err := json.Unmarshal(raw, &extra); err != nil {
-		return parsedFindingEntry{}, err
-	}
 	cp := make(json.RawMessage, len(raw))
 	copy(cp, raw)
 	return parsedFindingEntry{
 		Finding:        f,
-		SuppressReview: extra.SuppressReview,
+		SuppressReview: f.SuppressReview,
 		Raw:            cp,
 	}, nil
 }
@@ -1023,16 +1029,43 @@ func contractHomePath(home, p string) string {
 	return clean
 }
 
+func normalizeMacOSAlias(p string) string {
+	p = filepath.Clean(p)
+	if p == "/tmp" || strings.HasPrefix(p, "/tmp/") {
+		return "/private" + p
+	}
+	if p == "/var" || strings.HasPrefix(p, "/var/") {
+		return "/private" + p
+	}
+	return p
+}
+
 func normalizePathForMatch(home, p string) string {
 	expanded := expandHomePath(home, p)
 	if expanded == "" {
 		return ""
 	}
-	clean := filepath.Clean(expanded)
+	clean := normalizeMacOSAlias(expanded)
 	if clean != "/" {
 		clean = strings.TrimRight(clean, string(os.PathSeparator))
 	}
 	return clean
+}
+
+func normalizeFindingPathForMatch(home, p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	if home != "" {
+		cleanHome := filepath.Clean(home)
+		if trimmed == "/Users/<user>" {
+			trimmed = cleanHome
+		} else if strings.HasPrefix(trimmed, "/Users/<user>/") {
+			trimmed = filepath.Join(cleanHome, trimmed[len("/Users/<user>/"):])
+		}
+	}
+	return normalizePathForMatch(home, trimmed)
 }
 
 func isAppBundleNoisePath(home, p string) bool {
@@ -1175,14 +1208,14 @@ func newFindingsCmd(home string) *cobra.Command {
 			}
 			targets := make(map[string]bool, len(args))
 			for _, raw := range args {
-				if norm := normalizePathForMatch(home, raw); norm != "" {
+				if norm := normalizeFindingPathForMatch(home, raw); norm != "" {
 					targets[norm] = true
 				}
 			}
 			kept := make([]parsedFindingEntry, 0, len(doc.Entries))
 			removed := 0
 			for _, e := range doc.Entries {
-				norm := normalizePathForMatch(home, e.Finding.Path)
+				norm := normalizeFindingPathForMatch(home, e.Finding.Path)
 				if targets[norm] || (pruneApps && isAppBundleNoisePath(home, e.Finding.Path)) {
 					removed++
 					continue
@@ -1307,7 +1340,7 @@ func newPlanCmd(home string) *cobra.Command {
 						return fmt.Errorf("解析路径 %q 失败: %w", raw, err)
 					}
 				}
-				absPath = filepath.Clean(absPath)
+				absPath = normalizeMacOSAlias(absPath)
 				if err := executor.CheckRedline(home, absPath); err != nil {
 					return err
 				}
@@ -1410,7 +1443,10 @@ func newPlanCmd(home string) *cobra.Command {
 			}
 
 			if trimmedRoot := strings.TrimSpace(backupRoot); trimmedRoot != "" {
-				resolvedRoot, err := executor.CheckBackupRoot(home, trimmedRoot, p)
+				p.BackupRoot = trimmedRoot
+			}
+			if strings.TrimSpace(p.BackupRoot) != "" {
+				resolvedRoot, err := executor.CheckBackupRoot(home, p.BackupRoot, p)
 				if err != nil {
 					return err
 				}

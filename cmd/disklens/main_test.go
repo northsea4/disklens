@@ -1053,3 +1053,260 @@ func TestStatusShowsFindingsSummaryAndDossierGap(t *testing.T) {
 		}
 	}
 }
+
+func TestFindingsRemoveAndPlanAddMacOSAliasAndRedactedUser(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. findings remove: /tmp/... matches /private/tmp/... and /Users/<user>/... matches ~/...
+	seed := `{
+  "updated_at": "2026-12-11T10:00:00Z",
+  "findings": [
+    {
+      "path": "/private/tmp/disklens-alias-entry",
+      "title": "TmpEntry",
+      "category": "缓存",
+      "risk": "safe",
+      "re_download_cost": "zero",
+      "action_mode": "trash",
+      "recommended_action": "trash",
+      "explain": "tmp"
+    },
+    {
+      "path": "/Users/<user>/Library/Caches/RedactedCache",
+      "title": "RedactedCache",
+      "category": "缓存",
+      "risk": "safe",
+      "re_download_cost": "zero",
+      "action_mode": "trash",
+      "recommended_action": "trash",
+      "explain": "redacted"
+    },
+    {
+      "path": "~/Library/Caches/KeepMe",
+      "title": "KeepMe",
+      "category": "缓存",
+      "risk": "safe",
+      "re_download_cost": "zero",
+      "action_mode": "trash",
+      "recommended_action": "keep",
+      "explain": "keep"
+    }
+  ]
+}`
+	if err := os.WriteFile(dossier.FindingsPath(dataDir), []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origData := flagDataDir
+	defer func() { flagDataDir = origData }()
+
+	root := newRootCmd(home)
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{
+		"--data-dir", dataDir,
+		"findings", "remove",
+		"/tmp/disklens-alias-entry",
+		"~/Library/Caches/RedactedCache",
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("findings remove alias failed: %v", err)
+	}
+	doc, err := loadFindingsDoc(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Entries) != 1 || doc.Entries[0].Finding.Path != "~/Library/Caches/KeepMe" {
+		t.Fatalf("expected only KeepMe remaining, got: %+v", doc.Entries)
+	}
+
+	// 2. plan add: /tmp/<dir> idempotently updates existing /private/tmp/<dir> without duplicating
+	aliasDir, err := os.MkdirTemp("/tmp", "disklens-plan-alias-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(aliasDir) })
+	writeNonZeroFile(t, filepath.Join(aliasDir, "blob.bin"), 8192)
+
+	privateAlias := "/private" + aliasDir
+	if err := plan.SavePlan(dataDir, &plan.Plan{
+		Version: 1,
+		Items: []plan.PlanEntry{
+			{
+				ID:          "existing-alias",
+				Title:       "OldAlias",
+				Action:      plan.ActionTrash,
+				DisplayPath: privateAlias,
+				Paths:       []string{privateAlias},
+				PhysBytes:   4096,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	root = newRootCmd(home)
+	out.Reset()
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{
+		"--data-dir", dataDir,
+		"plan", "add", aliasDir,
+		"--action", "trash",
+		"--title", "UpdatedAlias",
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("plan add /tmp alias failed: %v", err)
+	}
+	p, _, err := plan.LoadPlan(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Items) != 1 {
+		t.Fatalf("expected idempotent update (1 item), got %d: %+v", len(p.Items), p.Items)
+	}
+	if p.Items[0].Title != "UpdatedAlias" || p.Items[0].Paths[0] != privateAlias {
+		t.Fatalf("unexpected updated alias plan item: %+v", p.Items[0])
+	}
+}
+
+func TestImportFindingsIncrementalPreservesUnknownFieldsAndRejectsCorrupt(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	existing := `{
+  "updated_at": "2026-12-10T00:00:00Z",
+  "custom_top": "keep-top",
+  "findings": [
+    {
+      "path": "~/Library/Caches/OldEntry",
+      "title": "OldEntry",
+      "category": "缓存",
+      "risk": "safe",
+      "re_download_cost": "zero",
+      "action_mode": "trash",
+      "recommended_action": "trash",
+      "explain": "old",
+      "custom_old": 123
+    }
+  ]
+}`
+	if err := os.WriteFile(dossier.FindingsPath(dataDir), []byte(existing), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	incomingFile := filepath.Join(tmp, "incoming.json")
+	if err := os.WriteFile(incomingFile, []byte(`[
+  {
+    "path": "~/Library/Caches/NewEntry",
+    "title": "NewEntry",
+    "category": "缓存",
+    "risk": "safe",
+    "re_download_cost": "zero",
+    "action_mode": "trash",
+    "recommended_action": "keep",
+    "explain": "new",
+    "suppress_review": true,
+    "custom_new": "keep-new"
+  }
+]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origData := flagDataDir
+	defer func() { flagDataDir = origData }()
+
+	root := newRootCmd(home)
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--data-dir", dataDir, "import-findings", incomingFile})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("incremental import-findings failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(dossier.FindingsPath(dataDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{`"custom_top": "keep-top"`, `"custom_old": 123`, `"custom_new": "keep-new"`, `"suppress_review": true`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected merged findings.json to preserve %s, got:\n%s", want, text)
+		}
+	}
+
+	// Corrupted findings.json must still abort without overwriting
+	corrupt := "{broken-findings"
+	if err := os.WriteFile(dossier.FindingsPath(dataDir), []byte(corrupt), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root = newRootCmd(home)
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--data-dir", dataDir, "import-findings", incomingFile})
+	if err := root.Execute(); err == nil {
+		t.Fatalf("expected incremental import-findings to fail on corrupted findings.json")
+	}
+	gotCorrupt, _ := os.ReadFile(dossier.FindingsPath(dataDir))
+	if string(gotCorrupt) != corrupt {
+		t.Fatalf("corrupted findings.json must not be overwritten")
+	}
+}
+
+func TestPlanAddRechecksExistingBackupRootOverlap(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	backupRoot := filepath.Join(tmp, "cold-backups")
+	nestedTarget := filepath.Join(backupRoot, "nested-item")
+	if err := os.MkdirAll(nestedTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeNonZeroFile(t, filepath.Join(nestedTarget, "data.bin"), 4096)
+
+	if err := plan.SavePlan(dataDir, &plan.Plan{
+		Version:    1,
+		BackupRoot: backupRoot,
+		Items:      []plan.PlanEntry{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	origData := flagDataDir
+	defer func() { flagDataDir = origData }()
+
+	// Adding a path inside existing plan.BackupRoot without --backup-root must be rejected
+	root := newRootCmd(home)
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--data-dir", dataDir, "plan", "add", nestedTarget})
+	if err := root.Execute(); err == nil {
+		t.Fatalf("expected plan add to reject target overlapping existing BackupRoot")
+	}
+
+	p, _, err := plan.LoadPlan(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Items) != 0 {
+		t.Fatalf("plan.json must remain unchanged when BackupRoot overlap is rejected, got: %+v", p.Items)
+	}
+}
