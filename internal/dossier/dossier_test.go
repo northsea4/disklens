@@ -793,3 +793,135 @@ func TestSuppressReviewAliasOrderIndependence(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildDossierTargetedSnapshotExtractsDirectChildren(t *testing.T) {
+	home := "/Users/alice"
+	targetRoot := "/Volumes/DataDisk/workspace"
+	snap := &snapshot.Snapshot{
+		ID:      "2026-12-11T10-00-00-targeted",
+		Scope:   snapshot.ScopeTargeted,
+		Targets: []string{targetRoot},
+		System:  macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: targetRoot, Phys: 2 << 30, Files: 20, MTime: 1700000000},
+				{Path: targetRoot + "/cache-dir", Phys: 500 << 20, Files: 10, MTime: 1700000000},
+				{Path: targetRoot + "/cache-dir/nested", Phys: 400 << 20, Files: 5, MTime: 1700000000},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: targetRoot + "/big-dump.bin", Phys: 300 << 20, MTime: 1700000000},
+			},
+		},
+	}
+
+	d := BuildDossier(snap, map[string]int64{}, nil, nil, 20, 10<<20, false)
+	if len(d.Suspects) != 2 {
+		t.Fatalf("expected 2 direct suspects under targeted root (dir + file), got %d: %+v", len(d.Suspects), d.Suspects)
+	}
+	got := map[string]string{}
+	for _, s := range d.Suspects {
+		got[s.Path] = s.EntryType
+	}
+	if got[targetRoot+"/cache-dir"] != "dir" || got[targetRoot+"/big-dump.bin"] != "file" {
+		t.Fatalf("unexpected targeted dossier suspects: %+v", d.Suspects)
+	}
+	if _, hasRoot := got[targetRoot]; hasRoot {
+		t.Fatalf("target root itself must not appear as a suspect")
+	}
+}
+
+func TestAppendTargetedCandidatesDedupSuppressRedlineAndLimit(t *testing.T) {
+	home := t.TempDir()
+	targetRoot := filepath.Join(home, "custom-target")
+	sshTarget := home // scanning home directly so ~/.ssh is a direct child
+
+	snap := &snapshot.Snapshot{
+		ID:      "2026-12-11T11-00-00-targeted",
+		Scope:   snapshot.ScopeTargeted,
+		Targets: []string{targetRoot, sshTarget},
+		System:  macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: targetRoot, Phys: 5 << 30, Files: 100, MTime: 1700000000},
+				{Path: filepath.Join(targetRoot, "already-builtin"), Phys: 2 << 30, Files: 10, MTime: 1700000000},
+				{Path: filepath.Join(targetRoot, "suppressed-dir"), Phys: 1500 << 20, Files: 10, MTime: 1700000000},
+				{Path: filepath.Join(targetRoot, "candidate-dir"), Phys: 800 << 20, Files: 12, MTime: 1700000000},
+				{Path: filepath.Join(targetRoot, "candidate-dir", "deep-child"), Phys: 600 << 20, Files: 5, MTime: 1700000000},
+				{Path: filepath.Join(home, ".ssh"), Phys: 50 << 20, Files: 3, MTime: 1700000000},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: filepath.Join(targetRoot, "candidate-file.iso"), Phys: 900 << 20, MTime: 1700000000},
+				{Path: filepath.Join(targetRoot, "already-agent.dmg"), Phys: 1 << 30, MTime: 1700000000},
+			},
+		},
+	}
+
+	existing := []rules.ReviewItem{
+		{
+			ID:          "builtin-1",
+			Source:      "builtin",
+			DisplayPath: "~/custom-target/already-builtin",
+			Paths:       []string{"~/custom-target/already-builtin"},
+			PhysBytes:   2 << 30,
+		},
+		{
+			ID:          "agent-1",
+			Source:      "agent",
+			DisplayPath: "~/custom-target/already-agent.dmg",
+			Paths:       []string{"~/custom-target/already-agent.dmg"},
+			PhysBytes:   1 << 30,
+		},
+	}
+	cached := map[string]Finding{
+		"~/custom-target/suppressed-dir": {
+			Path:           "~/custom-target/suppressed-dir",
+			SuppressReview: true,
+		},
+	}
+	deltas := map[string]int64{
+		filepath.Join(targetRoot, "candidate-dir"):      100 << 20,
+		filepath.Join(targetRoot, "candidate-file.iso"): 200 << 20,
+	}
+
+	got := AppendTargetedCandidates(existing, snap, deltas, config.DefaultConfig(), cached, 50)
+
+	byPath := map[string]rules.ReviewItem{}
+	for _, it := range got {
+		byPath[it.DisplayPath] = it
+	}
+	if _, ok := byPath["~/custom-target"]; ok {
+		t.Fatalf("target root itself must never be emitted as candidate")
+	}
+	if _, ok := byPath["~/custom-target/suppressed-dir"]; ok {
+		t.Fatalf("suppressed_review path must not be emitted")
+	}
+	if _, ok := byPath["~/custom-target/candidate-dir/deep-child"]; ok {
+		t.Fatalf("depth-2 child must not be emitted as targeted candidate")
+	}
+	if byPath["~/custom-target/already-builtin"].Source != "builtin" {
+		t.Fatalf("builtin item should not be overwritten or duplicated")
+	}
+	if byPath["~/custom-target/already-agent.dmg"].Source != "agent" {
+		t.Fatalf("agent item should not be overwritten or duplicated")
+	}
+
+	dirItem, ok := byPath["~/custom-target/candidate-dir"]
+	if !ok || dirItem.Source != "targeted" || dirItem.Category != "定向扫描 · 目录" || dirItem.Risk != "review" || dirItem.ActionMode != "trash" || dirItem.DefaultAction != "keep" || dirItem.DeltaBytes != 100<<20 {
+		t.Fatalf("unexpected targeted dir item: %+v", dirItem)
+	}
+	fileItem, ok := byPath["~/custom-target/candidate-file.iso"]
+	if !ok || fileItem.Source != "targeted" || fileItem.Category != "定向扫描 · 大文件" || fileItem.Risk != "review" || fileItem.ActionMode != "trash" || fileItem.DeltaBytes != 200<<20 {
+		t.Fatalf("unexpected targeted file item: %+v", fileItem)
+	}
+	sshItem, ok := byPath["~/.ssh"]
+	if !ok || sshItem.Source != "targeted" || sshItem.Risk != "redline" || sshItem.ActionMode != "redline" {
+		t.Fatalf("expected ~/.ssh targeted candidate to be redline-protected, got %+v", sshItem)
+	}
+
+	// No-op on full snapshots
+	fullSnap := &snapshot.Snapshot{ID: "full-1", Scope: snapshot.ScopeFull, Targets: []string{targetRoot}, Scan: snap.Scan}
+	unchanged := AppendTargetedCandidates(existing, fullSnap, deltas, config.DefaultConfig(), cached, 50)
+	if len(unchanged) != len(existing) {
+		t.Fatalf("expected AppendTargetedCandidates to be no-op for full snapshot")
+	}
+}

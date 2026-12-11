@@ -1,5 +1,7 @@
 export type ActionType = 'keep' | 'backup_then_trash' | 'trash' | 'command'
 
+export type SnapshotScope = 'full' | 'targeted'
+
 export interface DiskUsage {
   path: string
   fs_type: string
@@ -18,6 +20,8 @@ export interface SnapshotMeta {
   root_used_pct: number
   scanned_phys: number
   total_files: number
+  scope?: SnapshotScope
+  targets?: string[]
 }
 
 export interface OverviewResponse {
@@ -35,6 +39,8 @@ export interface OverviewResponse {
   apfs_snapshots: string[]
   running_apps: string[]
   latest_snapshot: SnapshotMeta | null
+  default_snapshot_id?: string
+  latest_full_snapshot?: SnapshotMeta | null
   snapshots: SnapshotMeta[]
   config: {
     backup_root?: string
@@ -47,7 +53,7 @@ export interface OverviewResponse {
 export interface ReviewItem {
   id: string
   rule_id?: string
-  source: 'builtin' | 'artifact' | 'orphan' | 'agent'
+  source: 'builtin' | 'artifact' | 'orphan' | 'agent' | 'targeted'
   title: string
   category: string
   risk: 'safe' | 'review' | 'backup' | 'redline'
@@ -107,6 +113,8 @@ export interface ItemsResponse {
   snapshot_id?: string
   previous_snapshot_id?: string
   snapshot_created_at?: string
+  snapshot_scope?: SnapshotScope
+  snapshot_targets?: string[]
   items: ReviewItem[]
   growth_dirs: GrowthDir[]
   history: HistoryEntry[]

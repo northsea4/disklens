@@ -8,8 +8,8 @@
 
 - **高速精准扫描**：基于 macOS 原生 `getattrlistbulk()` 多线程扫描，按 APFS 真实物理块占用统计，自动去重硬链接并严防跨挂载误扫；全盘模式默认扫描 8 个标准根（`/Applications`、`/Library`、`/opt`、`/private/var`、`/private/tmp`、`/Users/Shared`、`~`、`~/Library`），并支持 `scan_include` 自定义额外扫描路径与 `--path` 即时定向扫描。
 - **内置规则 + AI 语义取证**：内置重下成本分层（`zero` / `low` / `high` / `irreplaceable`）与保护白名单（`dossier` 默认排除正常已安装的 `/Applications/*.app` 本体）；未命中的大体积目录及直属超大单文件（`entry_type: "file"`）均可导出脱敏取证包（`dossier`），交由任意 AI Agent 分析并回写结论（支持 `suppress_review` 去噪与 `findings` 维护）。
-- **排除不失明 & 趋势追踪**：`Review Ignore` 隐藏已审目录但继续统计真实体积，支持膨胀唤醒阈值（Bloat Watchdog）；每次全盘扫描保存压缩快照并自动计算体积增长（Growth Delta）。
-- **内置 Web 审核看板 & 手机扫码**：单二进制内嵌 Web 界面，支持 `--lan` 生成一次性随机令牌与终端二维码手机审批；看板可管理审核忽略与自定义额外扫描路径（`scan_include`），且仅生成清理计划，无任何删除接口。
+- **排除不失明 & 多快照趋势追踪**：`Review Ignore` 隐藏已审目录但继续统计真实体积，支持膨胀唤醒阈值（Bloat Watchdog）；全盘扫描与 `--path` 定向扫描分别按独立配额保存压缩快照历史（互不挤占），全盘趋势仅基于全盘快照计算，同目标定向扫描也自动对比增长差值（Growth Delta）。
+- **内置 Web 审核看板 & 手机扫码**：单二进制内嵌 Web 界面，支持在**全盘快照与定向扫描历史之间自由切换**（支持 `--snapshot <id>` / `?snapshot=<id>` 直达指定扫描），支持 `--lan` 生成一次性随机令牌与终端二维码手机审批；看板可管理审核忽略与自定义额外扫描路径（`scan_include`），且仅生成清理计划，无任何删除接口。
 - **事务级安全执行**：默认 `--dry-run` 只读预演；内置红线路径（含 `/System`、`/usr`、`/private/tmp` 根目录本身及 `~/.ssh` 等敏感路径）与防符号链接穿透拦截；支持外置盘无损冷备（exFAT 自动 BSD `tar` 归档 + SHA-256 校验 + 一键 `restore.sh`）、标准废纸篓移除（支持 Finder「放回原处」）及官方 CLI 白名单直清。
 
 ## 安装
@@ -39,23 +39,24 @@ disklens --version
 ```bash
 # 全盘扫描（默认覆盖 8 个标准根 + config.yaml 中的 scan_include）并保存压缩历史快照
 disklens scan
-# 查看最新快照概览、findings.json 摘要与未覆盖 dossier 缺口提示（>=200 MiB）
-disklens status
+# 查看最新快照概览（或通过 --snapshot <id> 查看指定全盘/定向快照）、findings.json 摘要与未覆盖 dossier 缺口提示
+disklens status [--snapshot <id>]
 
-# 即时定向扫描指定目录（可重复传 --path；仅输出 Top 目录/单文件摘要或 JSON，绝不写入 snapshots/）
+# 定向扫描指定目录（可重复传 --path；默认保存为独立配额的定向快照，可直接接入 dossier 与 Web 看板；纯一次性查询可加 --no-save）
 disklens scan --path /private/tmp --path ~/Downloads --top 20
 disklens scan --path ~/Downloads --json
-disklens scan --path ~/Downloads -o /tmp/downloads-scan.json
+disklens scan --path ~/Downloads -o /tmp/downloads-scan.json --no-save
 ```
 
-> **说明**：全盘扫描默认覆盖 `/Applications`、`/Library`、`/opt`、`/private/var`、`/private/tmp`、`/Users/Shared`、`~`（不含 `Library`）与 `~/Library` 共 8 个根（`/private/tmp` 等系统根目录本身受红线保护，仅允许清理其内部具体无害条目）；如需持续纳入其他目录，可在 `~/.config/disklens/config.yaml` 中配置 `scan_include`，或在 Web 看板设置中添加，并通过 `disklens ignore list` 查看。定向扫描（`--path`）默认采用更细粒度阈值（`1 MiB` 目录 / `10 MiB` 单文件），且不会写入历史快照或污染增长基线。
+> **说明**：全盘扫描默认覆盖 `/Applications`、`/Library`、`/opt`、`/private/var`、`/private/tmp`、`/Users/Shared`、`~`（不含 `Library`）与 `~/Library` 共 8 个根（`/private/tmp` 等系统根目录本身受红线保护，仅允许清理其内部具体无害条目）；如需持续纳入其他目录，可在 `~/.config/disklens/config.yaml` 中配置 `scan_include`，或在 Web 看板设置中添加，并通过 `disklens ignore list` 查看。定向扫描（`--path`）默认采用更细粒度阈值（`1 MiB` 目录 / `10 MiB` 单文件），并默认保存为独立的定向快照（不挤占全盘 20 份历史配额，也不污染全盘增长趋势；需要跳过落盘时传 `--no-save`）。
 
 ### 2. 导出脱敏取证包并回写 AI 结论（可选）
 
 将未被内置规则覆盖的不明大目录及直属超大单文件（`entry_type: "file"`）脱敏导出，交由 AI Agent 识别后导入结论：
 
 ```bash
-disklens dossier --top 25 --min-mb 200 --redact -o /tmp/dossier.json
+# 默认面向最新快照（全盘或定向），也可指定 --snapshot <id>（定向快照未指定 --min-mb 时默认 10 MiB）
+disklens dossier [--snapshot <id>] --top 25 --redact -o /tmp/dossier.json
 disklens import-findings /tmp/findings.json
 
 # 校验并备份原文件后整份替换 findings.json，或维护已有条目
@@ -76,11 +77,14 @@ disklens ignore list
 ### 4. 启动 Web 审核看板并保存清理计划
 
 ```bash
-# 本机浏览器审核
+# 本机浏览器审核（默认展示最新一次扫描，顶部可自由切换全盘与各次定向快照）
 disklens serve
 
+# 或直接聚焦指定快照（全盘或定向均可）
+disklens serve --snapshot <id>
+
 # 或局域网手机扫码审核（生成一次性随机令牌与二维码）
-disklens serve --lan
+disklens serve --lan [--snapshot <id>]
 ```
 
 在看板中勾选处理策略（废纸篓 / 外置盘冷备后清 / 保留）并点击「保存清理计划」，生成清理计划 `plan.json`。
@@ -105,13 +109,13 @@ disklens apply --apply
 | 命令 | 说明 |
 | :--- | :--- |
 | `disklens scan` | 全盘只读扫描（8 个默认根 + `scan_include`）并保存压缩历史快照 |
-| `disklens scan --path <dir> [--top 20] [--json] [-o <file>]` | 即时定向扫描指定目录（可重复 `--path`），输出 Top 目录/单文件摘要或 JSON，不写快照 |
-| `disklens status` | 查看最新快照概览、空间变化、`findings.json` 摘要与未覆盖 `dossier` 缺口提示 |
-| `disklens dossier` | 导出未覆盖大目录及直属超大单文件（`entry_type: "file"`）的脱敏取证包供 AI Agent 分析（默认排除正常已安装 `.app`） |
+| `disklens scan --path <dir> [--top 20] [--json] [-o <file>] [--no-save]` | 定向扫描指定目录（可重复 `--path`），默认保存为独立配额的定向快照并输出 `snapshot_id`（`--no-save` 跳过落盘） |
+| `disklens status [--snapshot <id>]` | 查看最新或指定快照（全盘/定向）概览、空间变化、历史快照计数、`findings.json` 摘要与 `dossier` 缺口提示 |
+| `disklens dossier [--snapshot <id>]` | 导出最新或指定快照中未覆盖大目录及直属超大单文件的脱敏取证包供 AI Agent 分析（默认排除正常已安装 `.app`） |
 | `disklens import-findings [--replace] <file>` | 导入 AI Agent 生成的语义取证结论（支持目录与单文件路径；`--replace` 校验并备份后整份替换） |
 | `disklens findings <list\|remove>` | 查看 `findings.json` 统计/明细（`list [--json]`），或移除指定路径及历史 `.app` 噪音项（`remove <path...> [--prune-apps]`） |
 | `disklens ignore <add\|list\|rm>` | 管理审核忽略规则、膨胀唤醒阈值，并可通过 `list` 查看 `scan_exclude` 与 `scan_include` |
-| `disklens serve [--lan] [--port 8765]` | 启动内置 Web 审核看板（管理审核忽略与 `scan_include`，只读审核并保存计划，`/api/status` 暴露服务 `version` 与 `skill_sha`） |
+| `disklens serve [--lan] [--port 8765] [--snapshot <id>]` | 启动内置 Web 审核看板（支持全盘/定向快照历史切换、`?snapshot=<id>` 直达、管理忽略与 `scan_include`，`/api/status` 暴露 `version` 与 `skill_sha`） |
 | `disklens plan add <path...> [--action trash\|backup_then_trash] [--title <title>]` | 校验红线并将指定目标规范写入/合并至 `plan.json`（替代手写计划） |
 | `disklens apply [plan.json] [--apply]` | 预演校验或安全执行已保存的清理计划 |
 | `disklens skill check <path> [--json]` | 校验指定 `SKILL.md` 与当前 CLI 内嵌版本的 SHA-256 一致性，防止 CLI/Skill 版本漂移 |

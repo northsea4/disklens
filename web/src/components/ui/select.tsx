@@ -260,7 +260,7 @@ export const SelectContent = React.forwardRef<HTMLDivElement, SelectContentProps
           bottom: coords.bottom,
           left: coords.left,
           minWidth: coords.minWidth,
-          maxWidth: 'min(320px, calc(100vw - 16px))',
+          maxWidth: 'min(460px, calc(100vw - 16px))',
           maxHeight: coords.maxHeight,
         }}
         className={cn(

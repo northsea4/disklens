@@ -247,7 +247,7 @@ func writeNonZeroFile(t *testing.T, path string, size int) {
 	}
 }
 
-func TestScanTargetedHumanJSONAndOutputNoSnapshot(t *testing.T) {
+func TestScanTargetedHumanJSONAndOutputSaveAndNoSave(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.yaml")
 	dataDir := filepath.Join(tmp, "data")
@@ -265,10 +265,33 @@ func TestScanTargetedHumanJSONAndOutputNoSnapshot(t *testing.T) {
 		flagConfig, flagDataDir = origCfg, origData
 	}()
 
-	// 1. Human-readable output + -o file (no snapshot written)
+	// 1. --no-save skips creating snapshots/
+	rootNoSave := newRootCmd(tmp)
+	var stdout, stderr bytes.Buffer
+	rootNoSave.SetOut(&stdout)
+	rootNoSave.SetErr(&stderr)
+	rootNoSave.SetArgs([]string{
+		"--config", cfgPath,
+		"--data-dir", dataDir,
+		"scan",
+		"--path", target,
+		"--no-save",
+		"--min-dir-mb", "0",
+		"--min-file-mb", "0",
+		"--top", "5",
+	})
+	if err := rootNoSave.Execute(); err != nil {
+		t.Fatalf("scan --path --no-save failed: %v\nstderr: %s", err, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "snapshots")); !os.IsNotExist(err) {
+		t.Fatalf("targeted scan with --no-save must not create snapshots directory, got err=%v", err)
+	}
+
+	// 2. Default scan --path saves targeted snapshot + human output + -o JSON with snapshot_id
+	stdout.Reset()
+	stderr.Reset()
 	outFile := filepath.Join(tmp, "reports", "targeted.json")
 	root := newRootCmd(tmp)
-	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
 	root.SetArgs([]string{
@@ -285,19 +308,14 @@ func TestScanTargetedHumanJSONAndOutputNoSnapshot(t *testing.T) {
 		t.Fatalf("scan --path failed: %v\nstderr: %s", err, stderr.String())
 	}
 
-	// Verify snapshots/ directory was NEVER created
-	if _, err := os.Stat(filepath.Join(dataDir, "snapshots")); !os.IsNotExist(err) {
-		t.Fatalf("targeted scan must not create snapshots directory, got err=%v", err)
-	}
-
 	text := stdout.String()
-	for _, want := range []string{"定向扫描完成", "扫描目标", "总物理占用", "Top 5 最大子目录", "Top 5 最大单文件", "sub-big", "huge.bin", outFile} {
+	for _, want := range []string{"定向扫描完成", "定向快照已保存", "disklens dossier --snapshot", "disklens serve --snapshot", "扫描目标", "总物理占用", "Top 5 最大子目录", "Top 5 最大单文件", "sub-big", "huge.bin", outFile} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("expected human output to contain %q, got:\n%s", want, text)
 		}
 	}
 
-	// Verify -o output file is valid JSON
+	// Verify -o output file is valid JSON with snapshot_id
 	rawFile, err := os.ReadFile(outFile)
 	if err != nil {
 		t.Fatalf("failed to read -o file: %v", err)
@@ -306,14 +324,21 @@ func TestScanTargetedHumanJSONAndOutputNoSnapshot(t *testing.T) {
 	if err := json.Unmarshal(rawFile, &fileRep); err != nil {
 		t.Fatalf("invalid JSON in -o file: %v\n%s", err, string(rawFile))
 	}
+	if fileRep.SnapshotID == "" {
+		t.Fatalf("expected snapshot_id in saved targeted report")
+	}
 	if fileRep.TotalFiles < 2 || len(fileRep.TopDirs) == 0 || len(fileRep.TopFiles) == 0 {
 		t.Fatalf("unexpected targeted report from -o: %+v", fileRep)
 	}
 	if !strings.HasSuffix(fileRep.TopFiles[0].Path, "huge.bin") {
 		t.Fatalf("expected huge.bin to be top file, got %+v", fileRep.TopFiles)
 	}
+	savedSnap, err := snapshot.LoadByID(dataDir, fileRep.SnapshotID)
+	if err != nil || savedSnap.EffectiveScope() != snapshot.ScopeTargeted {
+		t.Fatalf("expected saved targeted snapshot %q, got snap=%v err=%v", fileRep.SnapshotID, savedSnap, err)
+	}
 
-	// 2. Pure --json stdout output (no noise text)
+	// 3. Pure --json stdout output (with --no-save omits snapshot_id)
 	stdout.Reset()
 	stderr.Reset()
 	rootJSON := newRootCmd(tmp)
@@ -324,6 +349,7 @@ func TestScanTargetedHumanJSONAndOutputNoSnapshot(t *testing.T) {
 		"--data-dir", dataDir,
 		"scan",
 		"--path", target,
+		"--no-save",
 		"--min-dir-mb", "0",
 		"--min-file-mb", "0",
 		"--top", "1",
@@ -336,11 +362,11 @@ func TestScanTargetedHumanJSONAndOutputNoSnapshot(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &jsonRep); err != nil {
 		t.Fatalf("stdout with --json must be pure valid JSON, got error %v:\n%s", err, stdout.String())
 	}
+	if jsonRep.SnapshotID != "" {
+		t.Fatalf("expected empty snapshot_id with --no-save, got %q", jsonRep.SnapshotID)
+	}
 	if len(jsonRep.TopDirs) != 1 || len(jsonRep.TopFiles) != 1 {
 		t.Fatalf("expected --top 1 to truncate dirs/files to 1, got dirs=%d files=%d", len(jsonRep.TopDirs), len(jsonRep.TopFiles))
-	}
-	if _, err := os.Stat(filepath.Join(dataDir, "snapshots")); !os.IsNotExist(err) {
-		t.Fatalf("targeted --json scan must not create snapshots directory")
 	}
 }
 
@@ -1330,5 +1356,91 @@ func TestPlanAddRechecksExistingBackupRootOverlap(t *testing.T) {
 	}
 	if len(p.Items) != 0 {
 		t.Fatalf("plan.json must remain unchanged when BackupRoot overlap is rejected, got: %+v", p.Items)
+	}
+}
+
+func TestStatusDossierAndServeSnapshotFlags(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	targetDir := filepath.Join(tmp, "targeted-root")
+
+	if err := config.Save(cfgPath, config.DefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+
+	fullSnap := &snapshot.Snapshot{
+		ID:        "2026-12-01T10-00-00",
+		CreatedAt: "2026-12-01T10:00:00Z",
+		Scope:     snapshot.ScopeFull,
+		System:    macos.SystemContext{HomeDir: home},
+		Scan:      scanner.ScanResult{TotalPhys: 5 << 30},
+	}
+	targetedSnap := &snapshot.Snapshot{
+		ID:        "2026-12-02T10-00-00-targeted",
+		CreatedAt: "2026-12-02T10:00:00Z",
+		Scope:     snapshot.ScopeTargeted,
+		Targets:   []string{targetDir},
+		System:    macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			TotalPhys: 50 << 20,
+			Dirs: []scanner.DirEntry{
+				{Path: targetDir, Phys: 50 << 20, Files: 5, MTime: 1700000000},
+				{Path: filepath.Join(targetDir, "cache-30mb"), Phys: 30 << 20, Files: 3, MTime: 1700000000},
+			},
+		},
+	}
+	if _, err := snapshot.Save(dataDir, fullSnap, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.Save(dataDir, targetedSnap, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	origCfg, origData := flagConfig, flagDataDir
+	defer func() { flagConfig, flagDataDir = origCfg, origData }()
+
+	// 1. status defaults to latest (targeted) and reports scope + history counts + targeted candidate
+	var out bytes.Buffer
+	root := newRootCmd(home)
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--config", cfgPath, "--data-dir", dataDir, "status"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("status failed: %v", err)
+	}
+	statusTxt := out.String()
+	for _, want := range []string{targetedSnap.ID, "定向扫描", "全盘 1 份，定向 1 份", "cache-30mb"} {
+		if !strings.Contains(statusTxt, want) {
+			t.Fatalf("expected status output to contain %q, got:\n%s", want, statusTxt)
+		}
+	}
+
+	// 2. dossier --snapshot targeted defaults to 10 MiB threshold and extracts 30 MiB suspect
+	out.Reset()
+	rootDos := newRootCmd(home)
+	rootDos.SetOut(&out)
+	rootDos.SetErr(&out)
+	rootDos.SetArgs([]string{"--config", cfgPath, "--data-dir", dataDir, "dossier", "--snapshot", targetedSnap.ID})
+	if err := rootDos.Execute(); err != nil {
+		t.Fatalf("dossier --snapshot failed: %v", err)
+	}
+	var dos dossier.Dossier
+	if err := json.Unmarshal(out.Bytes(), &dos); err != nil {
+		t.Fatalf("unmarshal dossier output failed: %v\n%s", err, out.String())
+	}
+	if dos.SnapshotID != targetedSnap.ID || len(dos.Suspects) != 1 || dos.Suspects[0].Path != filepath.Join(targetDir, "cache-30mb") {
+		t.Fatalf("unexpected targeted dossier output: %+v", dos)
+	}
+
+	// 3. serve --snapshot rejects missing/invalid snapshot ID before starting HTTP server
+	out.Reset()
+	rootServe := newRootCmd(home)
+	rootServe.SetOut(&out)
+	rootServe.SetErr(&out)
+	rootServe.SetArgs([]string{"--config", cfgPath, "--data-dir", dataDir, "serve", "--snapshot", "2099-01-01T00-00-00"})
+	if err := rootServe.Execute(); err == nil {
+		t.Fatalf("expected serve --snapshot with missing ID to fail")
 	}
 }

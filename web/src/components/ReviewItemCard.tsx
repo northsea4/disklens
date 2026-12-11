@@ -41,6 +41,21 @@ const riskBadge: Record<ReviewItem['risk'], { label: string; variant: 'safe' | '
   redline: { label: '红线保护', variant: 'danger' },
 }
 
+const sourceBadge: Record<
+  ReviewItem['source'],
+  { label: string; variant: 'default' | 'info' | 'warning' | 'purple' | 'outline'; className?: string }
+> = {
+  builtin: { label: '内置规则', variant: 'outline' },
+  artifact: { label: '构建产物', variant: 'info' },
+  orphan: { label: '卸载残留', variant: 'warning' },
+  agent: { label: 'AI 取证', variant: 'purple' },
+  targeted: {
+    label: '定向发现',
+    variant: 'info',
+    className: 'border-cyan-500/35 bg-cyan-500/15 text-cyan-300',
+  },
+}
+
 export function ReviewItemCard({
   item,
   decision,
@@ -55,6 +70,7 @@ export function ReviewItemCard({
   const isCLIDirect = item.action_mode === 'cli_direct'
   const cost = costBadge[item.re_download_cost] ?? { label: item.re_download_cost, variant: 'info' as const }
   const risk = riskBadge[item.risk] ?? { label: item.risk, variant: 'warning' as const }
+  const source = sourceBadge[item.source]
   const hasWake = Boolean(item.wake_reason)
 
   const handleCopy = async (key: 'path' | 'cmd', label: string, text: string) => {
@@ -111,6 +127,11 @@ export function ReviewItemCard({
               )}
               <Badge variant={risk.variant}>{risk.label}</Badge>
               <Badge variant={cost.variant}>{cost.label}</Badge>
+              {source && (
+                <Badge variant={source.variant} className={source.className}>
+                  {source.label}
+                </Badge>
+              )}
               {item.category && (
                 <span className="rounded-md bg-zinc-800/80 px-1.5 py-0.5 text-[11px] leading-tight text-zinc-400">
                   {item.category}

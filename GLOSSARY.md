@@ -7,11 +7,11 @@
 ### 采集与快照
 
 **Snapshot（快照）**:
-在某一时间点对本机磁盘占用与系统上下文的完整只读记录，持久化保存以支持历史对比。
+在某一时间点对本机磁盘占用与系统上下文的只读记录，持久化保存以支持历史对比与 Web 看板多快照切换；按范围分为 **全盘快照（`full`）** 与 **定向快照（`targeted`）**，两者独立配额淘汰、互不污染基线。
 _Avoid_: Scan dump, report cache, backup image
 
 **Growth Delta（增长差值）**:
-同一路径在最新 **Snapshot** 与前一份 **Snapshot** 之间的物理磁盘占用变化量，用于定位持续膨胀的目录。
+同一路径在当前 **Snapshot** 与前一份同范围匹配 **Snapshot**（全盘对比前一份全盘，定向对比相同目标集合的前一份定向）之间的物理磁盘占用变化量，用于定位持续膨胀的目录。
 _Avoid_: Diff size, size change
 
 **Physical Footprint（物理占用）**:
@@ -21,7 +21,7 @@ _Avoid_: Apparent size, logical size
 ### 规则、取证与审核
 
 **Review Item（待审项）**:
-由内置规则、构建产物探测、卸载残留探测或 **Agent Finding** 生成的一条可审核磁盘清理候选记录。
+由内置规则、构建产物探测、卸载残留探测、**Agent Finding** 或定向扫描未归类候选（`targeted`）生成的一条可审核磁盘清理候选记录。
 _Avoid_: Cleanup entry, target, junk item
 
 **Rule（规则）**:

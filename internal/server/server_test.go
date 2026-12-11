@@ -904,3 +904,187 @@ func TestSingleFileReviewItemInItemsAndPlan(t *testing.T) {
 		t.Fatalf("expected single-file item to be handled after removal: exists=%v handled=%v", fileItem.ExistsOnDisk, fileItem.Handled)
 	}
 }
+
+func TestMultiSnapshotSwitchingOverviewStatusAndTargetedItems(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	targetDir := filepath.Join(tmp, "target-work")
+	candDir := filepath.Join(targetDir, "big-cache")
+	if err := os.MkdirAll(candDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Save(cfgPath, config.DefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Save 1 full snapshot + 2 targeted snapshots for targetDir
+	fullSnap := &snapshot.Snapshot{
+		ID:        "2026-12-01T10-00-00",
+		CreatedAt: "2026-12-01T10:00:00Z",
+		Scope:     snapshot.ScopeFull,
+		System:    macos.SystemContext{HomeDir: home, Hostname: "test-mac"},
+		Scan:      scanner.ScanResult{TotalPhys: 10 << 30},
+	}
+	tSnap1 := &snapshot.Snapshot{
+		ID:        "2026-12-02T10-00-00-targeted",
+		CreatedAt: "2026-12-02T10:00:00Z",
+		Scope:     snapshot.ScopeTargeted,
+		Targets:   []string{targetDir},
+		System:    macos.SystemContext{HomeDir: home, Hostname: "test-mac"},
+		Scan: scanner.ScanResult{
+			TotalPhys: 1 << 30,
+			Dirs: []scanner.DirEntry{
+				{Path: targetDir, Phys: 1 << 30, Files: 5, MTime: 1700000000},
+				{Path: candDir, Phys: 400 << 20, Files: 3, MTime: 1700000000},
+			},
+		},
+	}
+	tSnap2 := &snapshot.Snapshot{
+		ID:        "2026-12-03T10-00-00-targeted",
+		CreatedAt: "2026-12-03T10:00:00Z",
+		Scope:     snapshot.ScopeTargeted,
+		Targets:   []string{targetDir},
+		System:    macos.SystemContext{HomeDir: home, Hostname: "test-mac"},
+		Scan: scanner.ScanResult{
+			TotalPhys: 2 << 30,
+			Dirs: []scanner.DirEntry{
+				{Path: targetDir, Phys: 2 << 30, Files: 8, MTime: 1700000000},
+				{Path: candDir, Phys: 900 << 20, Files: 6, MTime: 1700000000},
+			},
+		},
+	}
+	for _, s := range []*snapshot.Snapshot{fullSnap, tSnap1, tSnap2} {
+		if _, err := snapshot.Save(dataDir, s, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h, _, err := NewHandler(Options{
+		ConfigPath:        cfgPath,
+		DataDir:           dataDir,
+		HomeDir:           home,
+		DefaultSnapshotID: tSnap1.ID,
+		OverviewFn: func(h string, latest *snapshot.Snapshot) macos.SystemContext {
+			return macos.SystemContext{Hostname: "test-mac", HomeDir: h}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. /api/status exposes default_snapshot_id
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/status failed: %d", rec.Code)
+	}
+	var st StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.DefaultSnapshotID != tSnap1.ID {
+		t.Fatalf("expected default_snapshot_id=%q, got %q", tSnap1.ID, st.DefaultSnapshotID)
+	}
+
+	// 2. /api/overview returns latest_snapshot (tSnap2), latest_full_snapshot (fullSnap), and all 3 snapshots
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/overview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var ov OverviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &ov); err != nil {
+		t.Fatal(err)
+	}
+	if ov.DefaultSnapshotID != tSnap1.ID {
+		t.Fatalf("overview default_snapshot_id mismatch: %q", ov.DefaultSnapshotID)
+	}
+	if ov.LatestSnapshot == nil || ov.LatestSnapshot.ID != tSnap2.ID || ov.LatestSnapshot.Scope != snapshot.ScopeTargeted {
+		t.Fatalf("unexpected latest_snapshot: %+v", ov.LatestSnapshot)
+	}
+	if ov.LatestFullSnapshot == nil || ov.LatestFullSnapshot.ID != fullSnap.ID || ov.LatestFullSnapshot.Scope != snapshot.ScopeFull {
+		t.Fatalf("unexpected latest_full_snapshot: %+v", ov.LatestFullSnapshot)
+	}
+	if len(ov.Snapshots) != 3 {
+		t.Fatalf("expected 3 snapshots in overview, got %d", len(ov.Snapshots))
+	}
+
+	// 3. /api/items without query uses DefaultSnapshotID (tSnap1)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/items", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/items default failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var itResp ItemsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &itResp); err != nil {
+		t.Fatal(err)
+	}
+	if itResp.SnapshotID != tSnap1.ID || itResp.SnapshotScope != snapshot.ScopeTargeted || itResp.PreviousSnapshotID != "" {
+		t.Fatalf("unexpected default items response: id=%q scope=%q prev=%q", itResp.SnapshotID, itResp.SnapshotScope, itResp.PreviousSnapshotID)
+	}
+
+	// 4. /api/items?snapshot=tSnap2 computes delta against tSnap1 and includes targeted candidate
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/items?snapshot="+tSnap2.ID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/items?snapshot=tSnap2 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	itResp = ItemsResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &itResp); err != nil {
+		t.Fatal(err)
+	}
+	if itResp.SnapshotID != tSnap2.ID || itResp.PreviousSnapshotID != tSnap1.ID || itResp.SnapshotScope != snapshot.ScopeTargeted {
+		t.Fatalf("unexpected targeted items metadata: %+v", itResp)
+	}
+	if len(itResp.SnapshotTargets) != 1 || itResp.SnapshotTargets[0] != targetDir {
+		t.Fatalf("unexpected snapshot_targets: %+v", itResp.SnapshotTargets)
+	}
+	foundCand := false
+	for _, it := range itResp.Items {
+		if it.Source == "targeted" && it.DisplayPath == candDir {
+			foundCand = true
+			if it.DeltaBytes != 500<<20 {
+				t.Fatalf("expected +500MiB delta for targeted candidate, got %d", it.DeltaBytes)
+			}
+		}
+	}
+	if !foundCand {
+		t.Fatalf("expected targeted candidate for %s in items, got %+v", candDir, itResp.Items)
+	}
+
+	// 5. /api/items?snapshot=fullSnap returns full scope
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/items?snapshot="+fullSnap.ID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/items?snapshot=fullSnap failed: %d", rec.Code)
+	}
+	itResp = ItemsResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &itResp); err != nil {
+		t.Fatal(err)
+	}
+	if itResp.SnapshotID != fullSnap.ID || itResp.SnapshotScope != snapshot.ScopeFull {
+		t.Fatalf("unexpected full snapshot response: %+v", itResp)
+	}
+
+	// 6. Invalid / missing query snapshot returns 400 / 404
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/items?snapshot=../evil", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid snapshot ID, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/items?snapshot=2099-01-01T00-00-00", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for nonexistent snapshot ID, got %d", rec.Code)
+	}
+
+	// 7. buildServerURL formats token + snapshot properly
+	if got := buildServerURL("127.0.0.1", 8765, "", "snap-1"); got != "http://127.0.0.1:8765/?snapshot=snap-1" {
+		t.Fatalf("unexpected local snapshot URL: %s", got)
+	}
+	if got := buildServerURL("192.168.1.5", 8765, "tok123", "snap-1"); got != "http://192.168.1.5:8765/?token=tok123&snapshot=snap-1" {
+		t.Fatalf("unexpected LAN snapshot URL: %s", got)
+	}
+}

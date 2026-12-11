@@ -15,42 +15,123 @@ import (
 	"github.com/northsea4/disklens/internal/scanner"
 )
 
+const (
+	ScopeFull     = "full"
+	ScopeTargeted = "targeted"
+)
+
 // ErrNoSnapshots is returned when no saved snapshots exist in dataDir yet.
 var ErrNoSnapshots = errors.New("未找到历史快照")
+
+// ErrSnapshotNotFound is returned when a requested snapshot ID does not exist.
+var ErrSnapshotNotFound = errors.New("未找到指定快照")
+
+// ErrInvalidSnapshotID is returned when a snapshot ID contains illegal characters or path traversal.
+var ErrInvalidSnapshotID = errors.New("非法的快照 ID")
 
 type Snapshot struct {
 	ID        string              `json:"id"`
 	CreatedAt string              `json:"created_at"`
+	Scope     string              `json:"scope,omitempty"`
+	Targets   []string            `json:"targets,omitempty"`
 	System    macos.SystemContext `json:"system"`
 	Scan      scanner.ScanResult  `json:"scan"`
 }
 
+// EffectiveScope normalizes the snapshot scope, treating legacy/empty values as ScopeFull.
+func (s *Snapshot) EffectiveScope() string {
+	if s != nil && s.Scope == ScopeTargeted {
+		return ScopeTargeted
+	}
+	return ScopeFull
+}
+
 type Meta struct {
-	ID            string  `json:"id"`
-	FilePath      string  `json:"file_path"`
-	CreatedAt     string  `json:"created_at"`
-	RootUsedBytes uint64  `json:"root_used_bytes"`
-	RootFreeBytes uint64  `json:"root_free_bytes"`
-	RootUsedPct   float64 `json:"root_used_pct"`
-	ScannedPhys   uint64  `json:"scanned_phys"`
-	TotalFiles    uint64  `json:"total_files"`
+	ID            string   `json:"id"`
+	FilePath      string   `json:"file_path"`
+	CreatedAt     string   `json:"created_at"`
+	Scope         string   `json:"scope"`
+	Targets       []string `json:"targets,omitempty"`
+	RootUsedBytes uint64   `json:"root_used_bytes"`
+	RootFreeBytes uint64   `json:"root_free_bytes"`
+	RootUsedPct   float64  `json:"root_used_pct"`
+	ScannedPhys   uint64   `json:"scanned_phys"`
+	TotalFiles    uint64   `json:"total_files"`
+}
+
+func (s *Snapshot) toMeta(filePath string) Meta {
+	var targets []string
+	if len(s.Targets) > 0 {
+		targets = append([]string(nil), s.Targets...)
+	}
+	return Meta{
+		ID:            s.ID,
+		FilePath:      filePath,
+		CreatedAt:     s.CreatedAt,
+		Scope:         s.EffectiveScope(),
+		Targets:       targets,
+		RootUsedBytes: s.System.RootDisk.UsedBytes,
+		RootFreeBytes: s.System.RootDisk.FreeBytes,
+		RootUsedPct:   s.System.RootDisk.UsedPct,
+		ScannedPhys:   s.Scan.TotalPhys,
+		TotalFiles:    s.Scan.TotalFiles,
+	}
 }
 
 func Dir(dataDir string) string {
 	return filepath.Join(dataDir, "snapshots")
 }
 
-// Save writes a compressed .json.gz snapshot and prunes older snapshots beyond maxKeep.
+func validateSnapshotID(id string) error {
+	if id == "" || strings.TrimSpace(id) != id {
+		return fmt.Errorf("%w: %q", ErrInvalidSnapshotID, id)
+	}
+	if strings.HasPrefix(id, ".") || strings.Contains(id, "..") || strings.ContainsAny(id, `/\`) || filepath.Base(id) != id {
+		return fmt.Errorf("%w: %q", ErrInvalidSnapshotID, id)
+	}
+	for _, r := range id {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !isAlphaNum && r != '-' && r != '_' && r != '.' {
+			return fmt.Errorf("%w: %q", ErrInvalidSnapshotID, id)
+		}
+	}
+	return nil
+}
+
+func nextUniqueID(sdir, baseID string) string {
+	candidate := baseID
+	for suffix := 2; ; suffix++ {
+		if _, err := os.Stat(filepath.Join(sdir, candidate+".json.gz")); os.IsNotExist(err) {
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s-%d", baseID, suffix)
+	}
+}
+
+// Save writes a compressed .json.gz snapshot and prunes older snapshots of the same scope beyond maxKeep.
 func Save(dataDir string, snap *Snapshot, maxKeep int) (string, error) {
+	if snap == nil {
+		return "", errors.New("快照不能为空")
+	}
 	sdir := Dir(dataDir)
 	if err := os.MkdirAll(sdir, 0o755); err != nil {
 		return "", err
 	}
+	scope := snap.EffectiveScope()
+	snap.Scope = scope
+
+	now := time.Now()
 	if snap.ID == "" {
-		snap.ID = time.Now().Format("2006-01-02T15-04-05")
+		baseID := now.Format("2006-01-02T15-04-05")
+		if scope == ScopeTargeted {
+			baseID += "-targeted"
+		}
+		snap.ID = nextUniqueID(sdir, baseID)
+	} else if err := validateSnapshotID(snap.ID); err != nil {
+		return "", err
 	}
 	if snap.CreatedAt == "" {
-		snap.CreatedAt = time.Now().Format(time.RFC3339)
+		snap.CreatedAt = now.Format(time.RFC3339)
 	}
 
 	outPath := filepath.Join(sdir, snap.ID+".json.gz")
@@ -89,19 +170,74 @@ func Save(dataDir string, snap *Snapshot, maxKeep int) (string, error) {
 	cleanup = false
 
 	if maxKeep > 0 {
-		_ = pruneOld(sdir, maxKeep)
+		_ = pruneOld(sdir, scope, maxKeep)
 	}
 	return outPath, nil
 }
 
-func pruneOld(sdir string, maxKeep int) error {
+type loadedSnapshot struct {
+	filePath string
+	snap     *Snapshot
+}
+
+func compareSnapshotDesc(a, b *Snapshot) bool {
+	if a == nil || b == nil {
+		return a != nil
+	}
+	ta, errA := time.Parse(time.RFC3339Nano, a.CreatedAt)
+	tb, errB := time.Parse(time.RFC3339Nano, b.CreatedAt)
+	if errA == nil && errB == nil {
+		if !ta.Equal(tb) {
+			return ta.After(tb)
+		}
+	} else if a.CreatedAt != b.CreatedAt {
+		return a.CreatedAt > b.CreatedAt
+	}
+	return a.ID > b.ID
+}
+
+func loadAllSorted(sdir string) ([]loadedSnapshot, error) {
 	files, err := listFiles(sdir)
-	if err != nil || len(files) <= maxKeep {
+	if err != nil {
+		return nil, err
+	}
+	loaded := make([]loadedSnapshot, 0, len(files))
+	var firstErr error
+	for _, fn := range files {
+		s, err := Load(fn)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		loaded = append(loaded, loadedSnapshot{filePath: fn, snap: s})
+	}
+	if len(loaded) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	sort.SliceStable(loaded, func(i, j int) bool {
+		return compareSnapshotDesc(loaded[i].snap, loaded[j].snap)
+	})
+	return loaded, nil
+}
+
+func pruneOld(sdir, scope string, maxKeep int) error {
+	loaded, err := loadAllSorted(sdir)
+	if err != nil {
 		return err
 	}
-	// files are sorted newest-first
-	for _, old := range files[maxKeep:] {
-		_ = os.Remove(old)
+	var matched []loadedSnapshot
+	for _, item := range loaded {
+		if item.snap.EffectiveScope() == scope {
+			matched = append(matched, item)
+		}
+	}
+	if len(matched) <= maxKeep {
+		return nil
+	}
+	for _, old := range matched[maxKeep:] {
+		_ = os.Remove(old.filePath)
 	}
 	return nil
 }
@@ -143,25 +279,145 @@ func Load(path string) (*Snapshot, error) {
 	return &s, nil
 }
 
-// LoadLatestTwo returns (latest, previous, allFiles, error).
-// previous may be nil if only one snapshot exists.
-func LoadLatestTwo(dataDir string) (*Snapshot, *Snapshot, []string, error) {
-	files, err := listFiles(Dir(dataDir))
+// LoadByID loads a snapshot by its validated ID, returning ErrInvalidSnapshotID or ErrSnapshotNotFound on mismatch.
+func LoadByID(dataDir, id string) (*Snapshot, error) {
+	if err := validateSnapshotID(id); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(Dir(dataDir), id+".json.gz")
+	snap, err := Load(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("%w: %s", ErrSnapshotNotFound, id)
+		}
+		return nil, err
+	}
+	return snap, nil
+}
+
+// LoadLatest returns the newest snapshot across all scopes (sorted by CreatedAt desc, then ID desc).
+func LoadLatest(dataDir string) (*Snapshot, error) {
+	loaded, err := loadAllSorted(Dir(dataDir))
+	if err != nil {
+		return nil, err
+	}
+	if len(loaded) == 0 {
+		return nil, fmt.Errorf("%w（目录 %s 为空，请先运行 `disklens scan`）", ErrNoSnapshots, Dir(dataDir))
+	}
+	return loaded[0].snap, nil
+}
+
+// LoadLatestFull returns the latest two full-disk snapshots and all full-disk snapshot paths.
+func LoadLatestFull(dataDir string) (*Snapshot, *Snapshot, []string, error) {
+	loaded, err := loadAllSorted(Dir(dataDir))
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if len(files) == 0 {
+	var fulls []loadedSnapshot
+	for _, item := range loaded {
+		if item.snap.EffectiveScope() == ScopeFull {
+			fulls = append(fulls, item)
+		}
+	}
+	if len(fulls) == 0 {
 		return nil, nil, nil, fmt.Errorf("%w（目录 %s 为空，请先运行 `disklens scan`）", ErrNoSnapshots, Dir(dataDir))
 	}
-	latest, err := Load(files[0])
-	if err != nil {
-		return nil, nil, files, err
+	files := make([]string, len(fulls))
+	for i, item := range fulls {
+		files[i] = item.filePath
 	}
 	var prev *Snapshot
-	if len(files) >= 2 {
-		prev, _ = Load(files[1])
+	if len(fulls) >= 2 {
+		prev = fulls[1].snap
 	}
-	return latest, prev, files, nil
+	return fulls[0].snap, prev, files, nil
+}
+
+// LoadLatestTwo returns (latest, previous, allFullFiles, error) for full-disk snapshots.
+// previous may be nil if only one full snapshot exists.
+func LoadLatestTwo(dataDir string) (*Snapshot, *Snapshot, []string, error) {
+	return LoadLatestFull(dataDir)
+}
+
+func normalizedTargetSet(targets []string) []string {
+	if len(targets) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(targets))
+	out := make([]string, 0, len(targets))
+	for _, t := range targets {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		cleaned := filepath.Clean(t)
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			out = append(out, cleaned)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// LoadPreviousFor returns the immediately preceding comparable snapshot for current:
+// - for ScopeFull: the previous full snapshot
+// - for ScopeTargeted: the previous targeted snapshot with the exact same normalized target set
+func LoadPreviousFor(dataDir string, current *Snapshot) (*Snapshot, error) {
+	if current == nil {
+		return nil, nil
+	}
+	loaded, err := loadAllSorted(Dir(dataDir))
+	if err != nil {
+		return nil, err
+	}
+	startIdx := 0
+	foundCurrent := false
+	for i, item := range loaded {
+		if item.snap.ID == current.ID {
+			startIdx = i + 1
+			foundCurrent = true
+			break
+		}
+	}
+
+	curScope := current.EffectiveScope()
+	var curTargets []string
+	if curScope == ScopeTargeted {
+		curTargets = normalizedTargetSet(current.Targets)
+	}
+
+	for i := startIdx; i < len(loaded); i++ {
+		cand := loaded[i].snap
+		if cand.ID == current.ID {
+			continue
+		}
+		if !foundCurrent && !compareSnapshotDesc(current, cand) {
+			continue
+		}
+		if cand.EffectiveScope() != curScope {
+			continue
+		}
+		if curScope == ScopeTargeted {
+			if !equalStringSlices(curTargets, normalizedTargetSet(cand.Targets)) {
+				continue
+			}
+		}
+		return cand, nil
+	}
+	return nil, nil
 }
 
 // ComputeDirDeltas calculates (curr.Phys - prev.Phys) for each directory and large-file path.
@@ -198,28 +454,17 @@ func ComputeDirDeltas(prev, curr *Snapshot) map[string]int64 {
 	return deltas
 }
 
-// ListMetas returns lightweight metadata for all stored snapshots (newest first).
+// ListMetas returns lightweight metadata for all stored snapshots (full + targeted, newest first).
 func ListMetas(dataDir string) ([]Meta, error) {
-	files, err := listFiles(Dir(dataDir))
+	loaded, err := loadAllSorted(Dir(dataDir))
 	if err != nil {
+		// If directory has unreadable files only, return empty slice? Wait: preserve error on IO issues,
+		// and return empty if dir doesn't exist (loadAllSorted returns nil, nil for non-existent dir).
 		return nil, err
 	}
-	metas := make([]Meta, 0, len(files))
-	for _, fn := range files {
-		s, err := Load(fn)
-		if err != nil {
-			continue
-		}
-		metas = append(metas, Meta{
-			ID:            s.ID,
-			FilePath:      fn,
-			CreatedAt:     s.CreatedAt,
-			RootUsedBytes: s.System.RootDisk.UsedBytes,
-			RootFreeBytes: s.System.RootDisk.FreeBytes,
-			RootUsedPct:   s.System.RootDisk.UsedPct,
-			ScannedPhys:   s.Scan.TotalPhys,
-			TotalFiles:    s.Scan.TotalFiles,
-		})
+	metas := make([]Meta, 0, len(loaded))
+	for _, item := range loaded {
+		metas = append(metas, item.snap.toMeta(item.filePath))
 	}
 	return metas, nil
 }

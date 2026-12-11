@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   CheckSquare,
+  Crosshair,
+  History,
   RefreshCw,
   RotateCcw,
   Search,
@@ -47,6 +50,8 @@ import type {
   ItemsResponse,
   OverviewResponse,
   PlanEntry,
+  SnapshotMeta,
+  SnapshotScope,
 } from '@/types/api'
 
 const DRAFT_STORAGE_KEY = 'disklens.review.draft.v1'
@@ -85,6 +90,54 @@ function clearLocalDraft() {
   }
 }
 
+function getSnapshotScope(s?: SnapshotMeta | null): SnapshotScope {
+  return s?.scope === 'targeted' ? 'targeted' : 'full'
+}
+
+function formatSnapshotTargets(targets?: string[]): string {
+  if (!targets || targets.length === 0) return ''
+  if (targets.length === 1) return targets[0]
+  return `${targets[0]} 等 ${targets.length} 项`
+}
+
+function formatSnapshotOptionLabel(s: SnapshotMeta): string {
+  const timeStr = formatDateTime(s.created_at)
+  const sizeStr = formatBytes(s.scanned_phys)
+  if (getSnapshotScope(s) === 'targeted') {
+    const targetSummary = formatSnapshotTargets(s.targets)
+    return targetSummary
+      ? `定向扫描 · ${targetSummary} · ${timeStr} (${sizeStr})`
+      : `定向扫描 · ${timeStr} (${sizeStr})`
+  }
+  return `全盘扫描 · ${timeStr} (${sizeStr})`
+}
+
+function readSnapshotFromURL(): string {
+  try {
+    return new URLSearchParams(window.location.search).get('snapshot')?.trim() ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function syncSnapshotToURL(snapshotId: string | null) {
+  try {
+    const url = new URL(window.location.href)
+    if (snapshotId) {
+      url.searchParams.set('snapshot', snapshotId)
+    } else {
+      url.searchParams.delete('snapshot')
+    }
+    window.history.replaceState({}, '', url.pathname + url.search + url.hash)
+  } catch {
+    // Ignore history API restrictions
+  }
+}
+
+function buildItemsUrl(snapshotId?: string): string {
+  return snapshotId ? `/api/items?snapshot=${encodeURIComponent(snapshotId)}` : '/api/items'
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -112,6 +165,9 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 export default function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
   const [itemsData, setItemsData] = useState<ItemsResponse | null>(null)
+  const [selectedSnapshotId, setSelectedSnapshotId] = useState('')
+  const [missingSnapshotId, setMissingSnapshotId] = useState<string | null>(null)
+  const [serverPlanItems, setServerPlanItems] = useState<PlanEntry[]>([])
   const [ignoreRules, setIgnoreRules] = useState<IgnoreRule[]>([])
   const [scanExcludes, setScanExcludes] = useState<string[]>([])
   const [scanInclude, setScanInclude] = useState<string[]>([])
@@ -137,6 +193,7 @@ export default function App() {
   const [lastSavedAt, setLastSavedAt] = useState('')
   const [toasts, setToasts] = useState<ToastMessage[]>([])
   const filterSentinelRef = useRef<HTMLDivElement | null>(null)
+  const selectedSnapshotIdRef = useRef('')
 
   const pushToast = useCallback((title: string, detail?: string, tone: ToastMessage['tone'] = 'success') => {
     const id = Date.now() + Math.floor(Math.random() * 1000)
@@ -146,81 +203,129 @@ export default function App() {
     }, 5000)
   }, [])
 
-  const loadAll = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [ov, itResp, planResp, ignResp] = await Promise.all([
-        apiFetch<OverviewResponse>('/api/overview'),
-        apiFetch<ItemsResponse>('/api/items'),
-        apiFetch<CleanupPlan>('/api/plan'),
-        apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[]; scan_include?: string[] }>('/api/ignore'),
-      ])
-      setOverview(ov)
-      setItemsData(itResp)
-      setIgnoreRules(ignResp.ignore ?? [])
-      setScanExcludes(ignResp.scan_exclude ?? [])
-      setScanInclude(ignResp.scan_include ?? [])
-      setLastSavedAt(planResp.updated_at ?? '')
+  const loadAll = useCallback(
+    async (opts?: { requestedSnapshotId?: string; fromUrl?: boolean }) => {
+      setLoading(true)
+      try {
+        const [ov, planResp, ignResp] = await Promise.all([
+          apiFetch<OverviewResponse>('/api/overview'),
+          apiFetch<CleanupPlan>('/api/plan'),
+          apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[]; scan_include?: string[] }>('/api/ignore'),
+        ])
+        setOverview(ov)
+        setIgnoreRules(ignResp.ignore ?? [])
+        setScanExcludes(ignResp.scan_exclude ?? [])
+        setScanInclude(ignResp.scan_include ?? [])
+        setLastSavedAt(planResp.updated_at ?? '')
+        setServerPlanItems(planResp.items ?? [])
 
-      const savedMap: Record<string, ActionType> = {}
-      for (const entry of planResp.items ?? []) {
-        savedMap[entry.id] = entry.action
-      }
-      const nextDecisions: Record<string, ActionType> = {}
-      for (const item of itResp.items ?? []) {
-        if (item.risk === 'redline' || item.action_mode === 'redline') {
-          nextDecisions[item.id] = 'keep'
-        } else {
-          nextDecisions[item.id] = savedMap[item.id] ?? 'keep'
+        let nextBackupRoot = ''
+        if (planResp.backup_root) {
+          nextBackupRoot = planResp.backup_root
+        } else if (ov.config.backup_root) {
+          nextBackupRoot = ov.config.backup_root
+        } else if (!planResp.updated_at && (ov.external_volumes ?? []).length > 0) {
+          nextBackupRoot = ov.external_volumes[0].path
         }
-      }
-      setDecisions(nextDecisions)
-      setSavedDecisions(nextDecisions)
+        setBackupRoot(nextBackupRoot)
+        setSavedBackupRoot(nextBackupRoot)
 
-      let nextBackupRoot = ''
-      if (planResp.backup_root) {
-        nextBackupRoot = planResp.backup_root
-      } else if (ov.config.backup_root) {
-        nextBackupRoot = ov.config.backup_root
-      } else if (!planResp.updated_at && (ov.external_volumes ?? []).length > 0) {
-        nextBackupRoot = ov.external_volumes[0].path
-      }
-      setBackupRoot(nextBackupRoot)
-      setSavedBackupRoot(nextBackupRoot)
+        const snapshots = ov.snapshots ?? []
+        const defaultSnapId = ov.default_snapshot_id || ov.latest_snapshot?.id || snapshots[0]?.id || ''
+        const requested = (opts?.requestedSnapshotId ?? '').trim()
 
-      // Restore unsaved local draft only if it matches the exact snapshot and server plan timestamp
-      const draft = readLocalDraft()
-      const snapId = itResp.snapshot_id ?? ''
-      const serverSavedAt = planResp.updated_at ?? ''
-      if (draft && snapId && draft.snapshotId === snapId && draft.savedAt === serverSavedAt) {
-        const merged: Record<string, ActionType> = { ...nextDecisions }
-        let restoredChanges = 0
-        for (const item of itResp.items ?? []) {
-          if (item.risk === 'redline' || item.action_mode === 'redline') continue
-          const draftAct = draft.decisions[item.id]
-          if (draftAct && draftAct !== merged[item.id]) {
-            merged[item.id] = draftAct
-            restoredChanges++
+        let resolvedId = defaultSnapId
+        if (requested) {
+          const exists = snapshots.some((s) => s.id === requested)
+          if (exists) {
+            resolvedId = requested
+            setMissingSnapshotId(null)
+          } else if (opts?.fromUrl) {
+            setMissingSnapshotId(requested)
+            setSelectedSnapshotId('')
+            selectedSnapshotIdRef.current = ''
+            setItemsData(null)
+            setDecisions({})
+            setSavedDecisions({})
+            return
+          } else {
+            resolvedId = defaultSnapId
+            setMissingSnapshotId(null)
+            syncSnapshotToURL(resolvedId || null)
+            pushToast(
+              '原快照已不在历史记录中',
+              resolvedId ? '已自动切换至最新快照' : '当前暂无可用快照',
+              'info',
+            )
+          }
+        } else {
+          setMissingSnapshotId(null)
+        }
+
+        const itResp = await apiFetch<ItemsResponse>(buildItemsUrl(resolvedId || undefined))
+        const finalSnapId = itResp.snapshot_id || resolvedId
+        setSelectedSnapshotId(finalSnapId)
+        selectedSnapshotIdRef.current = finalSnapId
+        setItemsData(itResp)
+        if (finalSnapId) {
+          syncSnapshotToURL(finalSnapId)
+        }
+
+        const savedMapById: Record<string, ActionType> = {}
+        const savedMapByPath: Record<string, ActionType> = {}
+        for (const entry of planResp.items ?? []) {
+          savedMapById[entry.id] = entry.action
+          if (entry.path) {
+            savedMapByPath[entry.path] = entry.action
           }
         }
-        const backupChanged = draft.backupRoot !== nextBackupRoot
-        const restoredBackup = backupChanged ? draft.backupRoot : nextBackupRoot
-        if (restoredChanges > 0 || backupChanged) {
-          setDecisions(merged)
-          setBackupRoot(restoredBackup)
-          const detail =
-            restoredChanges > 0
-              ? `保留了 ${restoredChanges} 项本地勾选记录`
-              : '保留了上次选择的冷备目标卷'
-          pushToast('已恢复上次未保存草稿', detail, 'info')
+        const nextDecisions: Record<string, ActionType> = {}
+        for (const item of itResp.items ?? []) {
+          if (item.risk === 'redline' || item.action_mode === 'redline') {
+            nextDecisions[item.id] = 'keep'
+          } else {
+            nextDecisions[item.id] =
+              savedMapById[item.id] ?? (item.path ? savedMapByPath[item.path] : undefined) ?? 'keep'
+          }
         }
+        setDecisions(nextDecisions)
+        setSavedDecisions(nextDecisions)
+
+        // Restore unsaved local draft only if it matches the exact snapshot and server plan timestamp
+        const draft = readLocalDraft()
+        const snapId = itResp.snapshot_id ?? ''
+        const serverSavedAt = planResp.updated_at ?? ''
+        if (draft && snapId && draft.snapshotId === snapId && draft.savedAt === serverSavedAt) {
+          const merged: Record<string, ActionType> = { ...nextDecisions }
+          let restoredChanges = 0
+          for (const item of itResp.items ?? []) {
+            if (item.risk === 'redline' || item.action_mode === 'redline') continue
+            const draftAct = draft.decisions[item.id]
+            if (draftAct && draftAct !== merged[item.id]) {
+              merged[item.id] = draftAct
+              restoredChanges++
+            }
+          }
+          const backupChanged = draft.backupRoot !== nextBackupRoot
+          const restoredBackup = backupChanged ? draft.backupRoot : nextBackupRoot
+          if (restoredChanges > 0 || backupChanged) {
+            setDecisions(merged)
+            setBackupRoot(restoredBackup)
+            const detail =
+              restoredChanges > 0
+                ? `保留了 ${restoredChanges} 项本地勾选记录`
+                : '保留了上次选择的冷备目标卷'
+            pushToast('已恢复上次未保存草稿', detail, 'info')
+          }
+        }
+      } catch (err) {
+        pushToast('加载失败', err instanceof Error ? err.message : String(err), 'error')
+      } finally {
+        setLoading(false)
       }
-    } catch (err) {
-      pushToast('加载失败', err instanceof Error ? err.message : String(err), 'error')
-    } finally {
-      setLoading(false)
-    }
-  }, [pushToast])
+    },
+    [pushToast],
+  )
 
   const refreshMetaPreservingDraft = useCallback(
     async (options?: {
@@ -228,13 +333,26 @@ export default function App() {
       prevDecisions?: Record<string, ActionType>
     }): Promise<{ resetCount: number }> => {
       try {
-        const [ov, itResp, ignResp] = await Promise.all([
+        const activeSnapId = selectedSnapshotIdRef.current || undefined
+        const [ov, ignResp] = await Promise.all([
           apiFetch<OverviewResponse>('/api/overview'),
-          apiFetch<ItemsResponse>('/api/items'),
           apiFetch<{ ignore: IgnoreRule[]; scan_exclude: string[]; scan_include?: string[] }>('/api/ignore'),
         ])
+        const snapshots = ov.snapshots ?? []
+        const stillExists = Boolean(activeSnapId && snapshots.some((s) => s.id === activeSnapId))
+        const targetSnapId = stillExists
+          ? activeSnapId
+          : ov.default_snapshot_id || ov.latest_snapshot?.id || snapshots[0]?.id || undefined
+
+        const itResp = await apiFetch<ItemsResponse>(buildItemsUrl(targetSnapId))
+        const finalSnapId = itResp.snapshot_id || targetSnapId || ''
         setOverview(ov)
         setItemsData(itResp)
+        setSelectedSnapshotId(finalSnapId)
+        selectedSnapshotIdRef.current = finalSnapId
+        if (finalSnapId && !stillExists) {
+          syncSnapshotToURL(finalSnapId)
+        }
         setIgnoreRules(ignResp.ignore ?? [])
         setScanExcludes(ignResp.scan_exclude ?? [])
         setScanInclude(ignResp.scan_include ?? [])
@@ -277,13 +395,17 @@ export default function App() {
   )
 
   useEffect(() => {
-    // Strip ?token=... from address bar once cookie has been set by the server
+    // Strip ?token=... from address bar once cookie has been set by the server (preserving ?snapshot= and other params)
     if (window.location.search.includes('token=')) {
       const url = new URL(window.location.href)
       url.searchParams.delete('token')
       window.history.replaceState({}, '', url.pathname + url.search + url.hash)
     }
-    void loadAll()
+    const urlSnapshot = readSnapshotFromURL()
+    void loadAll({
+      requestedSnapshotId: urlSnapshot || undefined,
+      fromUrl: Boolean(urlSnapshot),
+    })
   }, [loadAll])
 
   const allItems = itemsData?.items ?? []
@@ -475,13 +597,27 @@ export default function App() {
     }
   }, [allItems, decisions])
 
+  const preservedPlanEntries = useMemo(() => {
+    const currentItemIds = new Set<string>()
+    const currentItemPaths = new Set<string>()
+    for (const it of allItems) {
+      currentItemIds.add(it.id)
+      if (it.path) currentItemPaths.add(it.path)
+    }
+    return serverPlanItems.filter((entry) => {
+      if (currentItemIds.has(entry.id)) return false
+      if (entry.path && currentItemPaths.has(entry.path)) return false
+      return true
+    })
+  }, [allItems, serverPlanItems])
+
   const buildPlanPayload = useCallback((): CleanupPlan => {
-    const entries: PlanEntry[] = []
+    const currentEntries: PlanEntry[] = []
     for (const it of allItems) {
       if (it.handled) continue
       const act = decisions[it.id] ?? 'keep'
       if (act === 'keep') continue
-      entries.push({
+      currentEntries.push({
         id: it.id,
         rule_id: it.rule_id,
         source: it.source,
@@ -503,9 +639,9 @@ export default function App() {
       updated_at: new Date().toISOString(),
       snapshot_id: itemsData?.snapshot_id,
       backup_root: backupRoot || undefined,
-      items: entries,
+      items: [...preservedPlanEntries, ...currentEntries],
     }
-  }, [allItems, backupRoot, decisions, itemsData?.snapshot_id])
+  }, [allItems, backupRoot, decisions, itemsData?.snapshot_id, preservedPlanEntries])
 
   const handleDecisionChange = (id: string, action: ActionType) => {
     setDecisions((prev) => ({ ...prev, [id]: action }))
@@ -557,6 +693,7 @@ export default function App() {
         body: JSON.stringify(payload),
       })
       setLastSavedAt(saved.updated_at)
+      setServerPlanItems(saved.items ?? [])
       const nextSavedMap: Record<string, ActionType> = {}
       for (const it of allItems) {
         nextSavedMap[it.id] = decisions[it.id] ?? 'keep'
@@ -565,18 +702,23 @@ export default function App() {
       setSavedBackupRoot(backupRoot)
       clearLocalDraft()
 
+      const preservedNote =
+        preservedPlanEntries.length > 0
+          ? `（含其他快照保留的 ${preservedPlanEntries.length} 项）`
+          : ''
+
       const selectedVol = findMatchingVolume(overview?.external_volumes ?? [], backupRoot)
       const twoGiB = 2 * 1024 ** 3
       if (backupBytes > 0 && (!selectedVol || backupBytes + twoGiB > selectedVol.free_bytes)) {
         pushToast(
           '清理计划已保存（外置盘需注意）',
-          `共 ${saved.items.length} 项待执行，但冷备外置盘未就绪或余量不足 +2 GiB，执行时请挂载目标盘或使用 --backup-root。`,
+          `共 ${saved.items.length} 项待执行${preservedNote}，但冷备外置盘未就绪或余量不足 +2 GiB，执行时请挂载目标盘或使用 --backup-root。`,
           'warning',
         )
       } else {
         pushToast(
           '清理计划已保存至电脑',
-          `共 ${saved.items.length} 项待执行。请在本机终端运行 disklens apply 预览或 --apply 执行。`,
+          `共 ${saved.items.length} 项待执行${preservedNote}。请在本机终端运行 disklens apply 预览或 --apply 执行。`,
         )
       }
     } catch (err) {
@@ -715,6 +857,49 @@ export default function App() {
     [pushToast],
   )
 
+  const handleSelectSnapshot = useCallback(
+    (nextSnapshotId: string) => {
+      const targetId = nextSnapshotId.trim()
+      if (!targetId) return
+      if (targetId === selectedSnapshotId && !missingSnapshotId) return
+      if (
+        isDirty &&
+        !window.confirm('当前快照有未保存的清理决策，切换快照将丢弃未保存修改，确定切换吗？')
+      ) {
+        return
+      }
+      clearLocalDraft()
+      syncSnapshotToURL(targetId)
+      void loadAll({ requestedSnapshotId: targetId, fromUrl: false })
+    },
+    [isDirty, loadAll, missingSnapshotId, selectedSnapshotId],
+  )
+
+  const snapshotsList = overview?.snapshots ?? []
+  const defaultSnapshotId =
+    overview?.default_snapshot_id || overview?.latest_snapshot?.id || snapshotsList[0]?.id || ''
+  const latestFullSnapshot = useMemo(
+    () =>
+      overview?.latest_full_snapshot ??
+      snapshotsList.find((s) => getSnapshotScope(s) === 'full') ??
+      null,
+    [overview?.latest_full_snapshot, snapshotsList],
+  )
+  const currentSnapshotMeta = useMemo(() => {
+    const activeId = itemsData?.snapshot_id || selectedSnapshotId
+    if (!activeId) return null
+    return snapshotsList.find((s) => s.id === activeId) ?? null
+  }, [itemsData?.snapshot_id, selectedSnapshotId, snapshotsList])
+  const currentSnapshotScope: SnapshotScope =
+    itemsData?.snapshot_scope ?? getSnapshotScope(currentSnapshotMeta)
+  const currentSnapshotTargets =
+    itemsData?.snapshot_targets ?? currentSnapshotMeta?.targets ?? []
+  const isTargetedView = Boolean(
+    itemsData && !itemsData.needs_scan && currentSnapshotScope === 'targeted',
+  )
+  const allPendingAreTargeted =
+    isTargetedView && pendingItems.length > 0 && pendingItems.every((it) => it.source === 'targeted')
+
   const projectedFree = (overview?.root_disk.free_bytes ?? 0) + trashBytes + backupBytes + commandBytes
   const exportPlanSnapshot = useMemo(
     () => (exportOpen ? buildPlanPayload() : null),
@@ -758,7 +943,12 @@ export default function App() {
                 )}
               </div>
               <div className="text-[11px] text-zinc-400 truncate">
-                {overview?.hostname || 'macOS'} · 快照 {itemsData?.snapshot_id || '未采集'}
+                {overview?.hostname || 'macOS'} ·{' '}
+                {itemsData?.snapshot_id
+                  ? `${isTargetedView ? '定向快照' : '全盘快照'} ${itemsData.snapshot_id}`
+                  : missingSnapshotId
+                    ? `快照 ${missingSnapshotId} 不存在`
+                    : '快照未采集'}
                 {lastSavedAt ? ` · 计划已存 ${formatDateTime(lastSavedAt)}` : ''}
               </div>
             </div>
@@ -779,7 +969,10 @@ export default function App() {
                   return
                 }
                 clearLocalDraft()
-                void loadAll()
+                void loadAll({
+                  requestedSnapshotId: selectedSnapshotId || undefined,
+                  fromUrl: false,
+                })
               }}
               disabled={loading || saving}
             >
@@ -799,6 +992,140 @@ export default function App() {
           backupBytes={backupBytes}
           commandBytes={commandBytes}
         />
+
+        {/* Snapshot History Switcher */}
+        {snapshotsList.length > 0 && (
+          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0 flex-1">
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300 shrink-0">
+                <History className="h-3.5 w-3.5 text-sky-400" />
+                <span>扫描历史</span>
+              </div>
+              <div className="w-full sm:max-w-md min-w-0">
+                <Select
+                  value={selectedSnapshotId}
+                  onValueChange={handleSelectSnapshot}
+                >
+                  <SelectTrigger
+                    disabled={loading || saving}
+                    className={cn(
+                      'h-8 text-xs w-full',
+                      isTargetedView && 'border-cyan-500/50 bg-cyan-950/30 text-cyan-100',
+                    )}
+                    aria-label="切换扫描历史快照"
+                  >
+                    <SelectValue placeholder="选择扫描快照..." />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {snapshotsList.map((s) => (
+                      <SelectItem key={s.id} value={s.id} title={`${formatSnapshotOptionLabel(s)} · ${s.id}`}>
+                        {formatSnapshotOptionLabel(s)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0">
+              <span className="text-[11px] text-zinc-400 tabular-nums">
+                共 {snapshotsList.length} 份记录
+                {preservedPlanEntries.length > 0 && (
+                  <span className="text-sky-300/90"> · 其他快照已存 {preservedPlanEntries.length} 项计划</span>
+                )}
+              </span>
+              {isTargetedView && latestFullSnapshot && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={loading || saving}
+                  onClick={() => handleSelectSnapshot(latestFullSnapshot.id)}
+                  className="h-7 px-2.5 text-xs border-sky-500/40 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20 hover:text-white"
+                >
+                  切回最新全盘
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Invalid URL Snapshot Alert */}
+        {missingSnapshotId && (
+          <Card className="border-rose-500/45 bg-rose-950/25">
+            <CardContent className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-rose-100">
+              <div className="flex items-start sm:items-center gap-2 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5 sm:mt-0" />
+                <div className="min-w-0">
+                  <span className="font-semibold">未找到指定的快照：</span>
+                  <code className="font-mono bg-black/40 px-1.5 py-0.5 rounded text-rose-200 break-all">
+                    {missingSnapshotId}
+                  </code>
+                  <span className="text-rose-200/85">（该快照可能已被滚动淘汰，或链接参数有误）。</span>
+                </div>
+              </div>
+              {defaultSnapshotId && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={loading}
+                  onClick={() => handleSelectSnapshot(defaultSnapshotId)}
+                  className="h-7 px-3 shrink-0 border-rose-400/50 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25"
+                >
+                  切回最新快照
+                </Button>
+              )}
+            </CardContent>
+          </Card>
+        )}
+
+        {/* Targeted Snapshot Context Banner */}
+        {isTargetedView && (
+          <div className="rounded-xl border border-cyan-500/35 bg-cyan-950/20 px-3.5 py-2.5 text-xs text-cyan-100 space-y-1.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-300 shrink-0">
+                  <Crosshair className="h-3.5 w-3.5" />
+                  <span>当前为定向扫描视图</span>
+                </span>
+                {currentSnapshotTargets.map((t) => (
+                  <code
+                    key={t}
+                    className="font-mono text-[11px] bg-black/35 border border-cyan-500/25 px-1.5 py-0.5 rounded text-cyan-200 break-all"
+                  >
+                    {t}
+                  </code>
+                ))}
+                {itemsData?.snapshot_id && (
+                  <span className="text-[11px] font-mono text-cyan-300/75">
+                    ({itemsData.snapshot_id})
+                  </span>
+                )}
+              </div>
+              {latestFullSnapshot && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={loading || saving}
+                  onClick={() => handleSelectSnapshot(latestFullSnapshot.id)}
+                  className="h-7 px-2 text-xs text-cyan-200 hover:bg-cyan-500/15 hover:text-white self-start sm:self-auto shrink-0"
+                >
+                  切回最新全盘 ({formatDateTime(latestFullSnapshot.created_at)})
+                </Button>
+              )}
+            </div>
+            {allPendingAreTargeted && (
+              <div className="text-[11.5px] text-cyan-200/80">
+                提示：当前列表均为定向扫描直接发现的目录项，可直接勾选清理，也可让 AI 运行{' '}
+                <code className="font-mono bg-black/35 px-1 py-0.5 rounded text-cyan-100">
+                  disklens dossier
+                </code>{' '}
+                补充语义分析。
+              </div>
+            )}
+          </div>
+        )}
 
         {itemsData?.needs_scan && (
           <Card className="border-amber-500/40 bg-amber-950/20">
@@ -1053,6 +1380,8 @@ export default function App() {
               items={allItems}
               growthDirs={itemsData?.growth_dirs ?? []}
               decisions={decisions}
+              currentSnapshotScope={currentSnapshotScope}
+              currentSnapshotTargets={currentSnapshotTargets}
               ignoreRuleMap={ignoreRuleMap}
               busy={configMutating}
               onDecisionChange={handleDecisionChange}
@@ -1141,7 +1470,7 @@ export default function App() {
             </DialogDescription>
           </DialogHeader>
           <div className="rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-400">
-            仅重置当前页面的清理勾选，不影响已忽略规则；点击「保存清理计划」前不会覆写电脑上的{' '}
+            仅重置当前快照视图的清理勾选，不影响已忽略规则及其他快照中已保存的计划项；点击「保存清理计划」前不会覆写电脑上的{' '}
             <code className="font-mono text-zinc-200">plan.json</code>。
           </div>
           <DialogFooter>

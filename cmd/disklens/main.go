@@ -275,6 +275,7 @@ func configureChineseCLI(root *cobra.Command) {
 }
 
 type targetedScanReport struct {
+	SnapshotID  string              `json:"snapshot_id,omitempty"`
 	GeneratedAt string              `json:"generated_at"`
 	Targets     []string            `json:"targets"`
 	ElapsedMs   float64             `json:"elapsed_ms"`
@@ -397,13 +398,17 @@ func newScanCmd(home string) *cobra.Command {
 	var topN int
 	var asJSON bool
 	var outputPath string
+	var noSave bool
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "执行高速只读 APFS 磁盘扫描（全盘保存压缩快照，或 --path 定向扫描）",
+		Short: "执行高速只读 APFS 磁盘扫描（全盘保存压缩快照，或 --path 定向扫描并默认保存定向快照）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(scanPaths) == 0 {
 				if asJSON || strings.TrimSpace(outputPath) != "" {
 					return fmt.Errorf("--json 与 -o/--output 仅支持配合 --path 定向扫描使用")
+				}
+				if noSave {
+					return fmt.Errorf("--no-save 仅支持配合 --path 定向扫描使用")
 				}
 			} else {
 				if topN <= 0 {
@@ -416,7 +421,7 @@ func newScanCmd(home string) *cobra.Command {
 				return err
 			}
 
-			// 定向扫描模式：不采集 macOS 系统上下文，不写入 snapshots/，不污染历史基线
+			// 定向扫描模式：默认采集轻量系统上下文并写入独立配额的定向快照，--no-save 可跳过落盘
 			if len(scanPaths) > 0 {
 				minDirBytes := uint64(1 * 1024 * 1024)
 				if cmd.Flags().Changed("min-dir-mb") {
@@ -455,6 +460,22 @@ func newScanCmd(home string) *cobra.Command {
 				}
 
 				report := buildTargetedScanReport(targetedRes, topN)
+				var savedSnapPath string
+				if !noSave {
+					sysCtx := macos.CollectLightContext(home)
+					snap := &snapshot.Snapshot{
+						Scope:   snapshot.ScopeTargeted,
+						Targets: append([]string(nil), targetedRes.Targets...),
+						System:  sysCtx,
+						Scan:    *targetedRes.Result,
+					}
+					savedSnapPath, err = snapshot.Save(flagDataDir, snap, cfg.MaxSnapshots)
+					if err != nil {
+						return fmt.Errorf("保存定向快照失败: %w", err)
+					}
+					report.SnapshotID = snap.ID
+				}
+
 				var jsonBytes []byte
 				if asJSON || strings.TrimSpace(outputPath) != "" {
 					raw, err := json.MarshalIndent(report, "", "  ")
@@ -475,7 +496,16 @@ func newScanCmd(home string) *cobra.Command {
 					return err
 				}
 
-				fmt.Fprintf(out, "定向扫描完成（不写入历史快照）\n")
+				if noSave {
+					fmt.Fprintf(out, "定向扫描完成（未写入历史快照，--no-save）\n")
+				} else {
+					fmt.Fprintf(out, "定向扫描完成\n")
+					if fi, err := os.Stat(savedSnapPath); err == nil {
+						fmt.Fprintf(out, "  定向快照已保存：%s（%s，gzip 压缩后 %.1f KiB）\n", report.SnapshotID, savedSnapPath, float64(fi.Size())/1024.0)
+					} else {
+						fmt.Fprintf(out, "  定向快照已保存：%s\n", report.SnapshotID)
+					}
+				}
 				fmt.Fprintf(out, "  扫描目标：%s\n", strings.Join(report.Targets, ", "))
 				fmt.Fprintf(out, "  总物理占用：%s（逻辑大小 %s）\n", formatBytes(report.TotalPhys), formatBytes(report.TotalApp))
 				fmt.Fprintf(out, "  文件数：%d · 目录数：%d · 耗时：%.2f 秒 · 错误数：%d\n",
@@ -501,6 +531,11 @@ func newScanCmd(home string) *cobra.Command {
 
 				if strings.TrimSpace(outputPath) != "" {
 					fmt.Fprintf(out, "\nJSON 报告已保存至：%s\n", outputPath)
+				}
+				if !noSave && report.SnapshotID != "" {
+					fmt.Fprintf(out, "\n下一步：\n")
+					fmt.Fprintf(out, "  导出 AI 取证包：disklens dossier --snapshot %s\n", report.SnapshotID)
+					fmt.Fprintf(out, "  打开 Web 审核 ：disklens serve --snapshot %s\n", report.SnapshotID)
 				}
 				return nil
 			}
@@ -529,7 +564,7 @@ func newScanCmd(home string) *cobra.Command {
 			}
 
 			snap := &snapshot.Snapshot{
-				ID:        time.Now().Format("2006-01-02T15-04-05"),
+				Scope:     snapshot.ScopeFull,
 				CreatedAt: time.Now().Format(time.RFC3339),
 				System:    sysCtx,
 				Scan:      *res,
@@ -560,7 +595,8 @@ func newScanCmd(home string) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringArrayVar(&scanPaths, "path", nil, "定向扫描指定目录（可重复传入；仅输出结果，不写入历史快照）")
+	cmd.Flags().StringArrayVar(&scanPaths, "path", nil, "定向扫描指定目录（可重复传入；默认保存为独立配额的定向快照）")
+	cmd.Flags().BoolVar(&noSave, "no-save", false, "定向扫描时不写入历史快照，仅输出结果（需配合 --path）")
 	cmd.Flags().IntVar(&topN, "top", 20, "定向扫描时展示的 Top 目录与 Top 单文件条数")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "定向扫描时以纯 JSON 格式输出至标准输出（需配合 --path）")
 	cmd.Flags().StringVarP(&outputPath, "output", "o", "", "定向扫描时将 JSON 报告写入指定文件（需配合 --path）")
@@ -571,7 +607,8 @@ func newScanCmd(home string) *cobra.Command {
 }
 
 func newStatusCmd(home string) *cobra.Command {
-	return &cobra.Command{
+	var snapshotID string
+	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "查看磁盘空间摘要、历史快照数量与规则评估高亮",
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -579,17 +616,39 @@ func newStatusCmd(home string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			latest, prev, allFiles, err := snapshot.LoadLatestTwo(flagDataDir)
+			var current *snapshot.Snapshot
+			if strings.TrimSpace(snapshotID) != "" {
+				current, err = snapshot.LoadByID(flagDataDir, strings.TrimSpace(snapshotID))
+			} else {
+				current, err = snapshot.LoadLatest(flagDataDir)
+			}
 			if err != nil {
 				return err
 			}
-			deltas := snapshot.ComputeDirDeltas(prev, latest)
+			prev, err := snapshot.LoadPreviousFor(flagDataDir, current)
+			if err != nil {
+				return err
+			}
+			metas, err := snapshot.ListMetas(flagDataDir)
+			if err != nil {
+				return err
+			}
+			var fullCnt, targetedCnt int
+			for _, m := range metas {
+				if m.Scope == snapshot.ScopeTargeted {
+					targetedCnt++
+				} else {
+					fullCnt++
+				}
+			}
+
+			deltas := snapshot.ComputeDirDeltas(prev, current)
 			userRulesDir := filepath.Join(filepath.Dir(flagConfig), "rules")
 			ruleList, err := rules.LoadAll(userRulesDir)
 			if err != nil {
 				return err
 			}
-			items, covered := rules.Evaluate(latest, deltas, cfg, ruleList)
+			items, covered := rules.Evaluate(current, deltas, cfg, ruleList)
 			findingsDoc, err := loadFindingsDoc(flagDataDir)
 			if err != nil {
 				return err
@@ -598,7 +657,10 @@ func newStatusCmd(home string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			items = dossier.MergeFindings(items, latest, deltas, cfg, cached)
+			items = dossier.MergeFindings(items, current, deltas, cfg, cached)
+			if current.EffectiveScope() == snapshot.ScopeTargeted {
+				items = dossier.AppendTargetedCandidates(items, current, deltas, cfg, cached, 50)
+			}
 
 			var safeB, revB, ignB uint64
 			var pendingCnt, ignCnt, wakeCnt int
@@ -620,12 +682,18 @@ func newStatusCmd(home string) *cobra.Command {
 			}
 
 			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "最新快照：%s（已保存 %d 份）\n", latest.ID, len(allFiles))
+			if current.EffectiveScope() == snapshot.ScopeTargeted {
+				fmt.Fprintf(out, "当前快照：%s [定向扫描 · 目标：%s]（历史共 %d 份：全盘 %d 份，定向 %d 份）\n",
+					current.ID, strings.Join(current.Targets, ", "), len(metas), fullCnt, targetedCnt)
+			} else {
+				fmt.Fprintf(out, "当前快照：%s [全盘扫描]（历史共 %d 份：全盘 %d 份，定向 %d 份）\n",
+					current.ID, len(metas), fullCnt, targetedCnt)
+			}
 			fmt.Fprintf(out, "系统盘容量：已用 %.1f / %.1f GiB（%.1f%%），可用 %.1f GiB\n",
-				float64(latest.System.RootDisk.UsedBytes)/gib,
-				float64(latest.System.RootDisk.TotalBytes)/gib,
-				latest.System.RootDisk.UsedPct,
-				float64(latest.System.RootDisk.FreeBytes)/gib,
+				float64(current.System.RootDisk.UsedBytes)/gib,
+				float64(current.System.RootDisk.TotalBytes)/gib,
+				current.System.RootDisk.UsedPct,
+				float64(current.System.RootDisk.FreeBytes)/gib,
 			)
 			fmt.Fprintf(out, "评估条目：%d 项待审（安全可清 %.2f GiB · 需审/建议冷备 %.2f GiB），%d 项已忽略（%.2f GiB），%d 项膨胀唤醒\n",
 				pendingCnt, float64(safeB)/gib, float64(revB)/gib, ignCnt, float64(ignB)/gib, wakeCnt)
@@ -642,16 +710,25 @@ func newStatusCmd(home string) *cobra.Command {
 				fmt.Fprintf(out, "取证结论：0 条（尚未导入 findings.json）\n")
 			}
 
-			dos := dossier.BuildDossier(latest, deltas, covered, cached, 1000, 200*1024*1024, false, cfg.ScanInclude...)
+			gapMinMB := uint64(200)
+			if current.EffectiveScope() == snapshot.ScopeTargeted {
+				gapMinMB = 10
+			}
+			dos := dossier.BuildDossier(current, deltas, covered, cached, 1000, gapMinMB*1024*1024, false, cfg.ScanInclude...)
 			var gapGB float64
 			for _, s := range dos.Suspects {
 				gapGB += s.PhysGB
 			}
 			if len(dos.Suspects) > 0 {
-				fmt.Fprintf(out, "取证缺口：%d 项未覆盖大目录/文件（>=200 MiB，合计 %.2f GiB），可运行 \"disklens dossier\" 取证\n",
-					len(dos.Suspects), gapGB)
+				if current.EffectiveScope() == snapshot.ScopeTargeted {
+					fmt.Fprintf(out, "取证缺口：%d 项未覆盖大目录/文件（>=%d MiB，合计 %.2f GiB），可运行 \"disklens dossier --snapshot %s\" 取证\n",
+						len(dos.Suspects), gapMinMB, gapGB, current.ID)
+				} else {
+					fmt.Fprintf(out, "取证缺口：%d 项未覆盖大目录/文件（>=%d MiB，合计 %.2f GiB），可运行 \"disklens dossier\" 取证\n",
+						len(dos.Suspects), gapMinMB, gapGB)
+				}
 			} else {
-				fmt.Fprintf(out, "取证缺口：0 项未覆盖大目录/文件（>=200 MiB）\n")
+				fmt.Fprintf(out, "取证缺口：0 项未覆盖大目录/文件（>=%d MiB）\n", gapMinMB)
 			}
 
 			fmt.Fprintln(out, "\n前 12 个待审候选项：")
@@ -677,6 +754,8 @@ func newStatusCmd(home string) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&snapshotID, "snapshot", "", "指定要查看的历史快照 ID（默认取最新快照，不限全盘或定向）")
+	return cmd
 }
 
 func newDossierCmd(home string) *cobra.Command {
@@ -684,6 +763,7 @@ func newDossierCmd(home string) *cobra.Command {
 	var minMB uint64
 	var redact bool
 	var outPath string
+	var snapshotID string
 	cmd := &cobra.Command{
 		Use:   "dossier",
 		Short: "导出未解释大目录的脱敏元数据取证包，供 AI Agent 分析",
@@ -692,41 +772,56 @@ func newDossierCmd(home string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			latest, prev, _, err := snapshot.LoadLatestTwo(flagDataDir)
+			var current *snapshot.Snapshot
+			if strings.TrimSpace(snapshotID) != "" {
+				current, err = snapshot.LoadByID(flagDataDir, strings.TrimSpace(snapshotID))
+			} else {
+				current, err = snapshot.LoadLatest(flagDataDir)
+			}
 			if err != nil {
 				return err
 			}
-			deltas := snapshot.ComputeDirDeltas(prev, latest)
+			prev, err := snapshot.LoadPreviousFor(flagDataDir, current)
+			if err != nil {
+				return err
+			}
+			effectiveMinMB := minMB
+			if current.EffectiveScope() == snapshot.ScopeTargeted && !cmd.Flags().Changed("min-mb") {
+				effectiveMinMB = 10
+			}
+			deltas := snapshot.ComputeDirDeltas(prev, current)
 			userRulesDir := filepath.Join(filepath.Dir(flagConfig), "rules")
 			ruleList, err := rules.LoadAll(userRulesDir)
 			if err != nil {
 				return err
 			}
-			_, covered := rules.Evaluate(latest, deltas, cfg, ruleList)
+			_, covered := rules.Evaluate(current, deltas, cfg, ruleList)
 			cached, err := dossier.LoadFindings(flagDataDir)
 			if err != nil {
 				return err
 			}
-			dos := dossier.BuildDossier(latest, deltas, covered, cached, topN, minMB*1024*1024, redact, cfg.ScanInclude...)
+			dos := dossier.BuildDossier(current, deltas, covered, cached, topN, effectiveMinMB*1024*1024, redact, cfg.ScanInclude...)
 			raw, err := json.MarshalIndent(dos, "", "  ")
 			if err != nil {
 				return err
 			}
+			out := cmd.OutOrStdout()
 			if outPath != "" {
 				if err := os.WriteFile(outPath, raw, 0o644); err != nil {
 					return err
 				}
-				fmt.Printf("已导出 %d 个待取证目录至 %s\n", len(dos.Suspects), outPath)
+				fmt.Fprintf(out, "已导出 %d 个待取证目录至 %s\n", len(dos.Suspects), outPath)
 				return nil
 			}
-			fmt.Println(string(raw))
+			fmt.Fprintln(out, string(raw))
 			return nil
 		},
 	}
 	cmd.Flags().IntVar(&topN, "top", 20, "最多导出的未解释目录数量")
-	cmd.Flags().Uint64Var(&minMB, "min-mb", 200, "纳入导出的最小目录体积（MiB）")
+	cmd.Flags().Uint64Var(&minMB, "min-mb", 200, "纳入导出的最小目录体积（MiB；定向快照默认 10 MiB）")
 	cmd.Flags().BoolVar(&redact, "redact", false, "在输出路径中脱敏本机 macOS 用户名")
 	cmd.Flags().StringVarP(&outPath, "out", "o", "", "将取证包 JSON 写入指定文件（默认输出到标准输出）")
+	cmd.Flags().StringVar(&snapshotID, "snapshot", "", "指定要导出取证包的历史快照 ID（默认取最新快照，不限全盘或定向）")
 	_ = home
 	return cmd
 }
@@ -1583,27 +1678,36 @@ func newIgnoreCmd() *cobra.Command {
 func newServeCmd(home string) *cobra.Command {
 	var lan bool
 	var port int
+	var snapshotID string
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "启动内置 Web 审核看板（仅限只读审核与保存计划，无任何删除接口）",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			trimmedSnapID := strings.TrimSpace(snapshotID)
+			if trimmedSnapID != "" {
+				if _, err := snapshot.LoadByID(flagDataDir, trimmedSnapID); err != nil {
+					return err
+				}
+			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			meta := currentBuildMeta()
 			return server.ListenAndServe(ctx, server.Options{
-				ConfigPath: flagConfig,
-				DataDir:    flagDataDir,
-				HomeDir:    home,
-				Port:       port,
-				LAN:        lan,
-				Version:    meta.Version,
-				Commit:     meta.Commit,
-				SkillSHA:   meta.SkillSHA,
+				ConfigPath:        flagConfig,
+				DataDir:           flagDataDir,
+				HomeDir:           home,
+				Port:              port,
+				LAN:               lan,
+				Version:           meta.Version,
+				Commit:            meta.Commit,
+				SkillSHA:          meta.SkillSHA,
+				DefaultSnapshotID: trimmedSnapID,
 			}, os.Stdout)
 		},
 	}
 	cmd.Flags().BoolVar(&lan, "lan", false, "监听 0.0.0.0 并生成一次性随机令牌与终端二维码，支持局域网手机扫码审核")
 	cmd.Flags().IntVar(&port, "port", 8765, "Web 服务监听的 HTTP 端口")
+	cmd.Flags().StringVar(&snapshotID, "snapshot", "", "指定默认打开的历史快照 ID（全盘或定向快照均可）")
 	return cmd
 }
 

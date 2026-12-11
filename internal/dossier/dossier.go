@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/northsea4/disklens/internal/config"
+	"github.com/northsea4/disklens/internal/executor"
 	"github.com/northsea4/disklens/internal/macos"
 	"github.com/northsea4/disklens/internal/rules"
 	"github.com/northsea4/disklens/internal/scanner"
@@ -168,8 +169,13 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		filepath.Join(home, "Documents"):                   true,
 		filepath.Join(home, "Downloads"):                   true,
 	}
-	extraParents := make(map[string]bool, len(extraRoots)*2)
-	for _, rawRoot := range extraRoots {
+	effectiveExtraRoots := make([]string, 0, len(extraRoots)+len(snap.Targets))
+	effectiveExtraRoots = append(effectiveExtraRoots, extraRoots...)
+	if snap.EffectiveScope() == snapshot.ScopeTargeted {
+		effectiveExtraRoots = append(effectiveExtraRoots, snap.Targets...)
+	}
+	extraParents := make(map[string]bool, len(effectiveExtraRoots)*2)
+	for _, rawRoot := range effectiveExtraRoots {
 		trimmed := strings.TrimSpace(rawRoot)
 		if trimmed == "" {
 			continue
@@ -353,6 +359,7 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		childDirs := collectDirectChildDirNames(c.path, childDirsByParent[c.path], topChildren)
 		hints := fuzzyMatchAppsWithChildren(baseName, loc, childDirs, snap.System.InstalledApps)
 		suspectedOrphan := len(hints) == 0 &&
+			(snap.EffectiveScope() != snapshot.ScopeTargeted || len(snap.System.InstalledApps) > 0) &&
 			strings.HasPrefix(c.path, filepath.Join(home, "Library")+"/") &&
 			!isSystemLibraryEntry(baseName)
 		suspects = append(suspects, Suspect{
@@ -1040,6 +1047,249 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			}
 			items = filtered
 		}
+	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].PhysBytes != items[j].PhysBytes {
+			return items[i].PhysBytes > items[j].PhysBytes
+		}
+		return items[i].ID < items[j].ID
+	})
+	return items
+}
+
+// AppendTargetedCandidates appends unclassified direct child directories and standalone large files
+// under snap.Targets as reviewable cards when snap is a targeted snapshot.
+// Existing items (builtin/artifact/orphan/agent) and cached suppress_review paths are never duplicated.
+func AppendTargetedCandidates(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map[string]int64, cfg *config.Config, cached map[string]Finding, maxCandidates int) []rules.ReviewItem {
+	if snap == nil || snap.EffectiveScope() != snapshot.ScopeTargeted {
+		return items
+	}
+	if maxCandidates <= 0 {
+		maxCandidates = 50
+	}
+	home := snap.System.HomeDir
+
+	// Build normalized target root set (both raw cleaned and symlink/macOS-alias normalized).
+	targetRoots := make(map[string]bool, len(snap.Targets)*3)
+	for _, rawTarget := range snap.Targets {
+		trimmed := strings.TrimSpace(rawTarget)
+		if trimmed == "" {
+			continue
+		}
+		if rawExp := expandRawHome(home, trimmed); rawExp != "" {
+			targetRoots[rawExp] = true
+		}
+		if norm := expandAndNormalizePath(home, trimmed); norm != "" {
+			targetRoots[norm] = true
+		}
+		if resolved := normalizeExtraRoot(home, trimmed); resolved != "" {
+			targetRoots[resolved] = true
+		}
+	}
+	if len(targetRoots) == 0 {
+		return items
+	}
+
+	isTargetRoot := func(p string) bool {
+		cleaned := filepath.Clean(p)
+		if targetRoots[cleaned] {
+			return true
+		}
+		return targetRoots[normalizeMacOSAlias(cleaned)]
+	}
+	isDirectChildOfTarget := func(p string) bool {
+		cleaned := filepath.Clean(p)
+		if isTargetRoot(cleaned) {
+			return false
+		}
+		parent := filepath.Dir(cleaned)
+		if parent == cleaned {
+			return false
+		}
+		if targetRoots[parent] {
+			return true
+		}
+		return targetRoots[normalizeMacOSAlias(parent)]
+	}
+
+	baseUser := filepath.Base(filepath.Clean(home))
+	hasBaseUser := baseUser != "" && baseUser != "/" && baseUser != "."
+
+	addPathVariants := func(set map[string]bool, raw string) {
+		if raw == "" {
+			return
+		}
+		set[raw] = true
+		if rawExp := expandRawHome(home, raw); rawExp != "" {
+			set[rawExp] = true
+			set[contractHome(home, rawExp)] = true
+		}
+		if norm := expandAndNormalizePath(home, raw); norm != "" {
+			set[norm] = true
+			cNorm := contractHome(home, norm)
+			set[cNorm] = true
+			if rNorm := redactUsername(home, cNorm); rNorm != cNorm {
+				set[rNorm] = true
+			}
+		}
+		if hasBaseUser && strings.Contains(raw, "<user>") {
+			unredacted := strings.ReplaceAll(raw, "<user>", baseUser)
+			set[unredacted] = true
+			if rawExp := expandRawHome(home, unredacted); rawExp != "" {
+				set[rawExp] = true
+				set[contractHome(home, rawExp)] = true
+			}
+			if uNorm := expandAndNormalizePath(home, unredacted); uNorm != "" {
+				set[uNorm] = true
+				set[contractHome(home, uNorm)] = true
+			}
+		}
+	}
+
+	inPathSet := func(set map[string]bool, raw string) bool {
+		if len(set) == 0 || raw == "" {
+			return false
+		}
+		if set[raw] {
+			return true
+		}
+		if rawExp := expandRawHome(home, raw); rawExp != "" {
+			if set[rawExp] || set[contractHome(home, rawExp)] {
+				return true
+			}
+		}
+		if norm := expandAndNormalizePath(home, raw); norm != "" {
+			cNorm := contractHome(home, norm)
+			if set[norm] || set[cNorm] {
+				return true
+			}
+			if rNorm := redactUsername(home, cNorm); rNorm != cNorm && set[rNorm] {
+				return true
+			}
+		}
+		return false
+	}
+
+	coveredPaths := make(map[string]bool, len(items)*4)
+	seenIDs := make(map[string]bool, len(items)+maxCandidates)
+	for _, it := range items {
+		seenIDs[it.ID] = true
+		addPathVariants(coveredPaths, it.DisplayPath)
+		for _, p := range it.Paths {
+			addPathVariants(coveredPaths, p)
+		}
+	}
+
+	suppressedPaths := make(map[string]bool)
+	for raw, f := range cached {
+		if f.SuppressReview {
+			addPathVariants(suppressedPaths, raw)
+		}
+	}
+
+	type targetedCand struct {
+		path      string
+		phys      uint64
+		files     uint64
+		mtime     int64
+		entryType string
+	}
+	seenCandPath := make(map[string]bool)
+	var cands []targetedCand
+
+	for _, d := range snap.Scan.Dirs {
+		if d.Phys == 0 || !isDirectChildOfTarget(d.Path) {
+			continue
+		}
+		norm := normalizeMacOSAlias(d.Path)
+		if seenCandPath[norm] || inPathSet(coveredPaths, d.Path) || inPathSet(suppressedPaths, d.Path) {
+			continue
+		}
+		seenCandPath[norm] = true
+		cands = append(cands, targetedCand{
+			path:      d.Path,
+			phys:      d.Phys,
+			files:     d.Files,
+			mtime:     d.MTime,
+			entryType: "dir",
+		})
+	}
+	for _, f := range snap.Scan.LargeFiles {
+		if f.Phys == 0 || !isDirectChildOfTarget(f.Path) {
+			continue
+		}
+		norm := normalizeMacOSAlias(f.Path)
+		if seenCandPath[norm] || inPathSet(coveredPaths, f.Path) || inPathSet(suppressedPaths, f.Path) {
+			continue
+		}
+		seenCandPath[norm] = true
+		cands = append(cands, targetedCand{
+			path:      f.Path,
+			phys:      f.Phys,
+			files:     1,
+			mtime:     f.MTime,
+			entryType: "file",
+		})
+	}
+
+	if len(cands) == 0 {
+		return items
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].phys != cands[j].phys {
+			return cands[i].phys > cands[j].phys
+		}
+		return cands[i].path < cands[j].path
+	})
+	if len(cands) > maxCandidates {
+		cands = cands[:maxCandidates]
+	}
+
+	const explainText = "定向扫描发现的未归类条目，尚未匹配内置规则或 AI 取证结论；可直接审核决定或通过 disklens dossier 交由 AI 补充语义分析。"
+
+	for _, c := range cands {
+		dispPath := contractHome(home, c.path)
+		sum := sha256.Sum256([]byte(dispPath))
+		itemID := fmt.Sprintf("targeted-%x-%s", sum[:4], strings.ReplaceAll(strings.TrimPrefix(dispPath, "~/"), "/", "_"))
+		if seenIDs[itemID] {
+			continue
+		}
+		category := "定向扫描 · 目录"
+		if c.entryType == "file" {
+			category = "定向扫描 · 大文件"
+		}
+		risk := "review"
+		actionMode := "trash"
+		if executor.CheckRedline(home, c.path) != nil {
+			risk = "redline"
+			actionMode = "redline"
+		}
+		mtimeStr := "-"
+		if c.mtime > 0 {
+			mtimeStr = time.Unix(c.mtime, 0).Format("2006-01-02")
+		}
+		it := rules.ReviewItem{
+			ID:             itemID,
+			Source:         "targeted",
+			Title:          filepath.Base(c.path),
+			Category:       category,
+			Risk:           risk,
+			ReDownloadCost: "low",
+			ActionMode:     actionMode,
+			DefaultAction:  "keep",
+			DisplayPath:    dispPath,
+			Paths:          []string{dispPath},
+			Explain:        explainText,
+			PhysBytes:      c.phys,
+			DeltaBytes:     deltas[c.path],
+			Files:          c.files,
+			MTime:          mtimeStr,
+		}
+		rules.ApplyIgnore(cfg, home, &it)
+		items = append(items, it)
+		seenIDs[it.ID] = true
 	}
 
 	sort.SliceStable(items, func(i, j int) bool {

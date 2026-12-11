@@ -37,20 +37,22 @@ disklens skill check <当前 SKILL.md 路径>
 ### 第 1 步：采集只读快照并查看现状
 ```bash
 disklens scan
-disklens status
+disklens status [--snapshot <id>]
 ```
 - **默认扫描范围与红线**：全盘 `disklens scan` 默认扫描 8 个 macOS 标准根（`/Applications`、`/Library`、`/opt`、`/private/var`、`/private/tmp`、`/Users/Shared`、`~`、`~/Library`）以及 `config.yaml` 中配置的 `scan_include` 额外扫描路径（可用 `disklens ignore list` 查看，亦可在 Web 看板管理）。`/private/tmp` 等系统根目录本身受红线保护，禁止整根清理，仅可针对其内部具体无害子项评估。
-- **即时定向扫描（不写快照）**：若只想快速透视某个特定目录而不污染全盘快照与历史增长基线，使用：
+- **定向扫描（纳入独立扫描历史）**：若只需聚焦排查某个或若干特定目录，使用：
   ```bash
-  disklens scan --path <dir> [--path <dir2>] [--top 20] [--json] [-o /tmp/report.json]
+  disklens scan --path <dir> [--path <dir2>] [--top 20] [--json] [-o /tmp/report.json] [--no-save]
   ```
-  定向模式绝不写入 `snapshots/`，且默认采用更细粒度阈值（目录 `1 MiB` / 单文件 `10 MiB`），适合 AI 随时用 `--json` 获取结构化结果。
-- **完成判据**：成功输出最新 **Snapshot** ID、SSD 占用与剩余空间、以及 Top 待审候选摘要。若提示 FDA（Full Disk Access）未完整授予，先提醒用户在系统设置中为终端开启「完全磁盘访问权限」后再继续，避免漏扫 `~/Library`。
+  定向模式默认采用更细粒度阈值（目录 `1 MiB` / 单文件 `10 MiB`），且**默认保存为独立配额的定向快照**（`scope: "targeted"`，不挤占全盘 20 份历史配额，也不污染全盘增长趋势与全盘 Delta；同目标多次定向扫描自动互相计算增长差值）。输出（及 `--json` 中的 `snapshot_id`）会给出本次定向快照 ID，可直接衔接后续 `dossier` 与 Web 看板审核；仅在做纯一次性脚本查询、不希望入历史时才传 `--no-save`。
+- **完成判据**：成功输出本次 **Snapshot** ID（全盘或定向）、占用统计与待审摘要。若全盘扫描提示 FDA（Full Disk Access）未完整授予，先提醒用户在系统设置中为终端开启「完全磁盘访问权限」后再继续，避免漏扫 `~/Library`。
 
 ### 第 2 步：导出脱敏取证包（Dossier）
 ```bash
-disklens dossier --top 25 --min-mb 200 --redact -o /tmp/disklens-dossier.json
+# 默认面向最新快照（支持全盘或定向），也可用 --snapshot <id> 精准指定
+disklens dossier [--snapshot <id>] --top 25 --redact -o /tmp/disklens-dossier.json
 ```
+- 全盘快照默认 `--min-mb 200`；定向快照未显式传 `--min-mb` 时自动降至 `10` MiB，并直接以定向目标目录作为有效父根提取其下未覆盖大目录与直属超大单文件。
 - **完成判据**：获得 `/tmp/disklens-dossier.json`，其中仅包含未被内置规则和既有 `findings.json` 覆盖的不明大目录及直属超大单文件（目录默认为 `entry_type: "dir"`，直属超大单文件标记为 `entry_type: "file"`），包含 `path`、`entry_type`、`phys_gb`、`delta_gb`、`files`、`mtime`、`localized_name`、`top_children`、`matched_apps_hint`、`suspected_orphan` 等脱敏元数据。
 
 ### 第 3 步：语义取证并回写 `findings.json`
@@ -98,20 +100,25 @@ disklens import-findings /tmp/disklens-findings.json
 - **完成判据**：`disklens import-findings` 返回成功且 `disklens status` 展示出已合并的语义结论。
 
 ### 第 4 步：开看板前状态预检与启动人机共审 Web 看板
+无论本轮执行的是**全盘扫描**还是**定向扫描**，只要分析产生了待用户决策的候选条目，均应按当前对话实际上下文，**主动引导或启动对应快照的 Web 审核看板**（切勿因使用 `scan --path` 而跳过看板只给纯终端路径；即使只做了只读分析，也应在汇报末尾明确告知可打开该快照对应的看板进行可视化勾选）。
+
 启动或复用 `disklens serve` 前，**强制先做以下 3 项检查并向用户说明**：
-1. **检查取证完整性**：运行 `disklens status` 确认本轮是否已完成取证（是否存在大量未覆盖 `dossier` 缺口）。
+1. **检查取证完整性**：运行 `disklens status [--snapshot <id>]` 确认本轮目标快照是否已完成取证（是否存在大量未覆盖 `dossier` 缺口；定向扫描中未覆盖项虽也会自动以「定向发现」待审卡片呈现，但对复杂目录仍建议先完成 `dossier` + `import-findings` 再交由人类审核）。
 2. **检查 `findings.json` 质量**：结合 `disklens status` 或 `disklens findings list` 检查 `findings.json` 更新时间与 `keep` 噪音占比。
 3. **检查服务版本一致性**：若已有 `disklens serve` 进程在运行，通过 `/api/status` 返回的 `version`（及 `skill_sha`）字段对照 `disklens --version`；若版本落后或指纹不一致，须先停旧进程并**立即用新版重启**后再提供访问地址。
 
-启动命令：
-- 本机浏览器审核：`disklens serve`
-- 手机局域网扫码审核（自动生成一次性 128-bit Token 与二维码）：`disklens serve --lan`
+启动与视角选择：
+- **按当前上下文聚焦指定快照（Agent 推荐）**：
+  - 本机浏览器审核：`disklens serve --snapshot <id>`（若同版本看板已在运行，可直接提供带 `?snapshot=<id>` 的访问链接，无需重启）
+  - 手机局域网扫码审核（自动生成一次性 128-bit Token 与二维码，且链接自动附带 `snapshot=<id>`）：`disklens serve --lan --snapshot <id>`
+- **无特定指定时默认展示最新快照**：`disklens serve` / `disklens serve --lan` 默认加载最新一次扫描（不限全盘或定向），看板顶部支持随时在全盘与各次定向扫描历史之间切换，且「增长趋势」页始终只统计全盘快照。
 - 引导用户在看板中：
-  1. 查看 **物理占用（Physical Footprint）**、**增长差值（Growth Delta）** 与 **重下成本（Re-download Cost）**；
-  2. 为重要/不确定项挂载外置盘选择「冷备后清」（exFAT 盘会自动采用 BSD `.tar` 无损打包）；
-  3. 留意 **官方 CLI 直清（Direct CLI Purge）** 的「不进废纸篓」醒目警告；
-  4. 对暂不清理但需持续监控的目录配置 **审核忽略（Review Ignore）** 与 **膨胀唤醒（Bloat Watchdog）** 阈值（也可在终端用 `disklens ignore add`）；
-  5. 点击「保存清理计划」写入 `plan.json`。
+  1. 确认顶部当前处于预期的扫描记录（全盘或本次定向扫描目标），并按需通过扫描历史切换器对照其他快照；
+  2. 查看 **物理占用（Physical Footprint）**、**增长差值（Growth Delta）** 与 **重下成本（Re-download Cost）**；
+  3. 为重要/不确定项挂载外置盘选择「冷备后清」（exFAT 盘会自动采用 BSD `.tar` 无损打包）；
+  4. 留意 **官方 CLI 直清（Direct CLI Purge）** 的「不进废纸篓」醒目警告；
+  5. 对暂不清理但需持续监控的目录配置 **审核忽略（Review Ignore）** 与 **膨胀唤醒（Bloat Watchdog）** 阈值（也可在终端用 `disklens ignore add`）；
+  6. 点击「保存清理计划」写入 `plan.json`（多快照视图之间切换保存不会静默清空其他视图已有计划项）。
 - **完成判据**：用户确认已在看板保存 `plan.json`（或已通过导出获取计划 JSON）。
 
 ### 第 5 步：生成/预演计划与显式确认执行

@@ -5,13 +5,15 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ReviewItemCard } from '@/components/ReviewItemCard'
 import { copyToClipboard, formatBytes, formatDateTime, formatDelta } from '@/lib/utils'
-import type { ActionType, GrowthDir, IgnoreRule, ReviewItem, SnapshotMeta } from '@/types/api'
+import type { ActionType, GrowthDir, IgnoreRule, ReviewItem, SnapshotMeta, SnapshotScope } from '@/types/api'
 
 interface GrowthTrendTabProps {
   snapshots: SnapshotMeta[]
   items: ReviewItem[]
   growthDirs: GrowthDir[]
   decisions: Record<string, ActionType>
+  currentSnapshotScope?: SnapshotScope
+  currentSnapshotTargets?: string[]
   ignoreRuleMap?: Map<string, IgnoreRule>
   busy?: boolean
   onDecisionChange: (id: string, action: ActionType) => void
@@ -25,6 +27,8 @@ export function GrowthTrendTab({
   items,
   growthDirs,
   decisions,
+  currentSnapshotScope = 'full',
+  currentSnapshotTargets,
   ignoreRuleMap,
   busy = false,
   onDecisionChange,
@@ -34,7 +38,12 @@ export function GrowthTrendTab({
 }: GrowthTrendTabProps) {
   const [mode, setMode] = useState<'items' | 'dirs'>('items')
 
-  const chronoSnapshots = useMemo(() => [...snapshots].reverse(), [snapshots])
+  const fullSnapshots = useMemo(
+    () => snapshots.filter((s) => (s.scope ?? 'full') === 'full'),
+    [snapshots],
+  )
+  const chronoSnapshots = useMemo(() => [...fullSnapshots].reverse(), [fullSnapshots])
+  const isTargetedView = currentSnapshotScope === 'targeted'
 
   const sortedItemsByGrowth = useMemo(
     () =>
@@ -46,13 +55,25 @@ export function GrowthTrendTab({
 
   return (
     <div className="space-y-4">
+      {isTargetedView && (
+        <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/20 px-3.5 py-2 text-xs text-cyan-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            历史磁盘趋势仅统计全盘快照；下方待审项与目录增长对比同目标历史定向扫描
+            {currentSnapshotTargets && currentSnapshotTargets.length > 0
+              ? `（${currentSnapshotTargets.join('、')}）`
+              : ''}
+            。
+          </span>
+        </div>
+      )}
+
       {/* Multi-Snapshot Disk History Chart */}
       <Card>
         <CardHeader className="pb-2">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-2">
               <TrendingUp className="h-4 w-4 text-sky-400" />
-              <span>历史快照磁盘空间变化 ({chronoSnapshots.length} 份快照)</span>
+              <span>历史快照磁盘空间变化 ({chronoSnapshots.length} 份全盘快照)</span>
             </CardTitle>
             {chronoSnapshots.length >= 2 && (
               <span className="text-xs text-zinc-400">
@@ -63,7 +84,7 @@ export function GrowthTrendTab({
         </CardHeader>
         <CardContent>
           {chronoSnapshots.length === 0 ? (
-            <div className="text-xs text-zinc-500 py-4">暂无快照记录。</div>
+            <div className="text-xs text-zinc-500 py-4">暂无全盘快照记录。</div>
           ) : (
             <div className="space-y-2.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
@@ -133,7 +154,9 @@ export function GrowthTrendTab({
           </button>
         </div>
         <span className="text-xs text-zinc-400">
-          基于最新快照与前一份快照的物理占用增量排序
+          {isTargetedView
+            ? '基于同目标历史定向扫描的物理占用增量排序'
+            : '基于当前快照与前一份全盘快照的物理占用增量排序'}
         </span>
       </div>
 

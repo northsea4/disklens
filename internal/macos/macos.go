@@ -309,6 +309,28 @@ func DetectRunningApps() []string {
 	return list
 }
 
+// CollectLightContext gathers fast macOS system metadata (disk usage, volumes, FDA, running apps)
+// without slow app bundle indexing or APFS snapshot enumeration, suitable for targeted scans.
+func CollectLightContext(home string) SystemContext {
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	host, _ := os.Hostname()
+	rootDisk, err := GetDiskUsage("/System/Volumes/Data")
+	if err != nil {
+		rootDisk, _ = GetDiskUsage("/")
+	}
+	return SystemContext{
+		CollectedAt:     time.Now().Format(time.RFC3339),
+		Hostname:        host,
+		HomeDir:         home,
+		RootDisk:        rootDisk,
+		ExternalVolumes: ListExternalVolumes(),
+		FDA:             CheckFDA(home),
+		RunningApps:     DetectRunningApps(),
+	}
+}
+
 // CollectContext gathers all macOS system metadata needed for rules & dashboard.
 func CollectContext(home string) SystemContext {
 	if home == "" {

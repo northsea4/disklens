@@ -54,36 +54,40 @@ type Options struct {
 	Port       int
 	LAN        bool
 	Token      string // Optional fixed token (used in tests; random 128-bit hex when empty & LAN=true)
-	Version    string // Optional CLI app version exposed to Web UI
-	Commit     string // Optional CLI build commit exposed to Web UI
-	SkillSHA   string // Optional embedded SKILL.md short SHA256 exposed via /api/status
+	Version           string // Optional CLI app version exposed to Web UI
+	Commit            string // Optional CLI build commit exposed to Web UI
+	SkillSHA          string // Optional embedded SKILL.md short SHA256 exposed via /api/status
+	DefaultSnapshotID string // Optional default snapshot ID pinned by `disklens serve --snapshot <id>`
 
 	// OverviewFn optionally overrides live macOS system context collection (used in tests).
 	OverviewFn func(home string, latest *snapshot.Snapshot) macos.SystemContext
 }
 
 type StatusResponse struct {
-	Status   string `json:"status"`
-	Version  string `json:"version"`
-	Commit   string `json:"commit,omitempty"`
-	SkillSHA string `json:"skill_sha,omitempty"`
-	LANMode  bool   `json:"lan_mode"`
+	Status            string `json:"status"`
+	Version           string `json:"version"`
+	Commit            string `json:"commit,omitempty"`
+	SkillSHA          string `json:"skill_sha,omitempty"`
+	LANMode           bool   `json:"lan_mode"`
+	DefaultSnapshotID string `json:"default_snapshot_id,omitempty"`
 }
 
 type OverviewResponse struct {
-	Hostname        string            `json:"hostname"`
-	HomeDir         string            `json:"home_dir"`
-	AppVersion      string            `json:"app_version,omitempty"`
-	AppCommit       string            `json:"app_commit,omitempty"`
-	RootDisk        macos.DiskUsage   `json:"root_disk"`
-	ExternalVolumes []macos.DiskUsage `json:"external_volumes"`
-	FDA             macos.FDAStatus   `json:"fda"`
-	APFSSnapshots   []string          `json:"apfs_snapshots"`
-	RunningApps     []string          `json:"running_apps"`
-	LatestSnapshot  *snapshot.Meta    `json:"latest_snapshot"`
-	Snapshots       []snapshot.Meta   `json:"snapshots"`
-	Config          OverviewConfig    `json:"config"`
-	LANMode         bool              `json:"lan_mode"`
+	Hostname           string            `json:"hostname"`
+	HomeDir            string            `json:"home_dir"`
+	AppVersion         string            `json:"app_version,omitempty"`
+	AppCommit          string            `json:"app_commit,omitempty"`
+	DefaultSnapshotID  string            `json:"default_snapshot_id,omitempty"`
+	RootDisk           macos.DiskUsage   `json:"root_disk"`
+	ExternalVolumes    []macos.DiskUsage `json:"external_volumes"`
+	FDA                macos.FDAStatus   `json:"fda"`
+	APFSSnapshots      []string          `json:"apfs_snapshots"`
+	RunningApps        []string          `json:"running_apps"`
+	LatestSnapshot     *snapshot.Meta    `json:"latest_snapshot"`
+	LatestFullSnapshot *snapshot.Meta    `json:"latest_full_snapshot,omitempty"`
+	Snapshots          []snapshot.Meta   `json:"snapshots"`
+	Config             OverviewConfig    `json:"config"`
+	LANMode            bool              `json:"lan_mode"`
 }
 
 type OverviewConfig struct {
@@ -130,6 +134,8 @@ type ItemsResponse struct {
 	SnapshotID         string            `json:"snapshot_id,omitempty"`
 	PreviousSnapshotID string            `json:"previous_snapshot_id,omitempty"`
 	SnapshotCreatedAt  string            `json:"snapshot_created_at,omitempty"`
+	SnapshotScope      string            `json:"snapshot_scope,omitempty"`
+	SnapshotTargets    []string          `json:"snapshot_targets,omitempty"`
 	Items              []ItemDTO         `json:"items"`
 	GrowthDirs         []GrowthDirDTO    `json:"growth_dirs"`
 	History            []HistoryEntryDTO `json:"history"`
@@ -259,11 +265,10 @@ func ListenAndServe(ctx context.Context, opts Options, out io.Writer) error {
 		return fmt.Errorf("监听端口 %s 失败: %w", addr, err)
 	}
 
-	localURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
+	localURL := buildServerURL("127.0.0.1", opts.Port, token, opts.DefaultSnapshotID)
 	if opts.LAN {
-		localURL += "/?token=" + token
 		lanIP := DetectLANIP()
-		lanURL := fmt.Sprintf("http://%s:%d/?token=%s", lanIP, opts.Port, token)
+		lanURL := buildServerURL(lanIP, opts.Port, token, opts.DefaultSnapshotID)
 		fmt.Fprintln(out, "disklens 审核看板（局域网模式 — 仅限只读审核与保存计划，无任何删除接口）：")
 		fmt.Fprintf(out, "  本机访问：%s\n", localURL)
 		fmt.Fprintf(out, "  局域网  ：%s\n", lanURL)
@@ -436,10 +441,16 @@ func (s *server) collectOverview(home string, latest *snapshot.Snapshot) macos.S
 	}
 	if latest != nil {
 		sys.Hostname = latest.System.Hostname
+		if sys.Hostname == "" {
+			sys.Hostname, _ = os.Hostname()
+		}
 		if latest.System.HomeDir != "" {
 			sys.HomeDir = latest.System.HomeDir
 		}
 		sys.FDA = latest.System.FDA
+		if len(sys.FDA.Checked) == 0 && !sys.FDA.Granted {
+			sys.FDA = macos.CheckFDA(sys.HomeDir)
+		}
 		sys.APFSSnapshots = latest.System.APFSSnapshots
 	} else {
 		sys.Hostname, _ = os.Hostname()
@@ -449,17 +460,33 @@ func (s *server) collectOverview(home string, latest *snapshot.Snapshot) macos.S
 	return sys
 }
 
+func buildServerURL(host string, port int, token, snapshotID string) string {
+	base := fmt.Sprintf("http://%s:%d", host, port)
+	var params []string
+	if token != "" {
+		params = append(params, "token="+url.QueryEscape(token))
+	}
+	if snapshotID != "" {
+		params = append(params, "snapshot="+url.QueryEscape(snapshotID))
+	}
+	if len(params) == 0 {
+		return base
+	}
+	return base + "/?" + strings.Join(params, "&")
+}
+
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
 		return
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		Status:   "ok",
-		Version:  s.opts.Version,
-		Commit:   s.opts.Commit,
-		SkillSHA: s.opts.SkillSHA,
-		LANMode:  s.opts.LAN,
+		Status:            "ok",
+		Version:           s.opts.Version,
+		Commit:            s.opts.Commit,
+		SkillSHA:          s.opts.SkillSHA,
+		LANMode:           s.opts.LAN,
+		DefaultSnapshotID: s.opts.DefaultSnapshotID,
 	})
 }
 
@@ -473,7 +500,7 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	latest, _, _, err := snapshot.LoadLatestTwo(s.opts.DataDir)
+	latest, err := snapshot.LoadLatest(s.opts.DataDir)
 	if err != nil && !errors.Is(err, snapshot.ErrNoSnapshots) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -490,19 +517,29 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		m := metas[0]
 		latestMeta = &m
 	}
+	var latestFullMeta *snapshot.Meta
+	for i := range metas {
+		if metas[i].Scope == snapshot.ScopeFull {
+			m := metas[i]
+			latestFullMeta = &m
+			break
+		}
+	}
 
 	writeJSON(w, http.StatusOK, OverviewResponse{
-		Hostname:        sys.Hostname,
-		HomeDir:         sys.HomeDir,
-		AppVersion:      s.opts.Version,
-		AppCommit:       s.opts.Commit,
-		RootDisk:        sys.RootDisk,
-		ExternalVolumes: nonNilDisks(sys.ExternalVolumes),
-		FDA:             sys.FDA,
-		APFSSnapshots:   nonNilStrings(sys.APFSSnapshots),
-		RunningApps:     nonNilStrings(sys.RunningApps),
-		LatestSnapshot:  latestMeta,
-		Snapshots:       nonNilMetas(metas),
+		Hostname:           sys.Hostname,
+		HomeDir:            sys.HomeDir,
+		AppVersion:         s.opts.Version,
+		AppCommit:          s.opts.Commit,
+		DefaultSnapshotID:  s.opts.DefaultSnapshotID,
+		RootDisk:           sys.RootDisk,
+		ExternalVolumes:    nonNilDisks(sys.ExternalVolumes),
+		FDA:                sys.FDA,
+		APFSSnapshots:      nonNilStrings(sys.APFSSnapshots),
+		RunningApps:        nonNilStrings(sys.RunningApps),
+		LatestSnapshot:     latestMeta,
+		LatestFullSnapshot: latestFullMeta,
+		Snapshots:          nonNilMetas(metas),
 		Config: OverviewConfig{
 			BackupRoot:   cfg.BackupRoot,
 			ProjectRoots: nonNilStrings(cfg.ProjectRoots),
@@ -522,7 +559,33 @@ func (s *server) handleItems(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	latest, prev, _, err := snapshot.LoadLatestTwo(s.opts.DataDir)
+
+	var current *snapshot.Snapshot
+	querySnapID := strings.TrimSpace(r.URL.Query().Get("snapshot"))
+	if querySnapID != "" {
+		current, err = snapshot.LoadByID(s.opts.DataDir, querySnapID)
+		if err != nil {
+			if errors.Is(err, snapshot.ErrInvalidSnapshotID) {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if errors.Is(err, snapshot.ErrSnapshotNotFound) {
+				writeJSONError(w, http.StatusNotFound, err.Error())
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else if s.opts.DefaultSnapshotID != "" {
+		current, err = snapshot.LoadByID(s.opts.DataDir, s.opts.DefaultSnapshotID)
+		if err != nil {
+			if errors.Is(err, snapshot.ErrSnapshotNotFound) || errors.Is(err, snapshot.ErrInvalidSnapshotID) {
+				current, err = snapshot.LoadLatest(s.opts.DataDir)
+			}
+		}
+	} else {
+		current, err = snapshot.LoadLatest(s.opts.DataDir)
+	}
 	if err != nil {
 		if errors.Is(err, snapshot.ErrNoSnapshots) {
 			hist, herr := plan.LoadHistory(s.opts.DataDir)
@@ -542,20 +605,29 @@ func (s *server) handleItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	deltas := snapshot.ComputeDirDeltas(prev, latest)
+	prev, err := snapshot.LoadPreviousFor(s.opts.DataDir, current)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	deltas := snapshot.ComputeDirDeltas(prev, current)
 	userRulesDir := filepath.Join(filepath.Dir(s.opts.ConfigPath), "rules")
 	ruleList, err := rules.LoadAll(userRulesDir)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	rawItems, _ := rules.Evaluate(latest, deltas, cfg, ruleList)
+	rawItems, _ := rules.Evaluate(current, deltas, cfg, ruleList)
 	cached, err := dossier.LoadFindings(s.opts.DataDir)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	merged := dossier.MergeFindings(rawItems, latest, deltas, cfg, cached)
+	merged := dossier.MergeFindings(rawItems, current, deltas, cfg, cached)
+	if current.EffectiveScope() == snapshot.ScopeTargeted {
+		merged = dossier.AppendTargetedCandidates(merged, current, deltas, cfg, cached, 50)
+	}
 
 	hist, err := plan.LoadHistory(s.opts.DataDir)
 	if err != nil {
@@ -563,7 +635,7 @@ func (s *server) handleItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	home := latest.System.HomeDir
+	home := current.System.HomeDir
 	if home == "" {
 		home = s.opts.HomeDir
 	}
@@ -586,7 +658,7 @@ func (s *server) handleItems(w http.ResponseWriter, r *http.Request) {
 			ExistsOnDisk: exists,
 		}
 		if he, ok := findHistoryMatch(it, latestHistByID, latestHistByPath); ok && he.Status == plan.HistoryCompleted {
-			isCommandHandled := he.Action == plan.ActionCommand && latest.CreatedAt != "" && isExecutedAfterSnapshot(he.ExecutedAt, latest.CreatedAt)
+			isCommandHandled := he.Action == plan.ActionCommand && current.CreatedAt != "" && isExecutedAfterSnapshot(he.ExecutedAt, current.CreatedAt)
 			isPathHandled := he.Action != plan.ActionCommand && !exists
 			if isCommandHandled || isPathHandled {
 				dto.Handled = true
@@ -623,11 +695,13 @@ func (s *server) handleItems(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, ItemsResponse{
 		NeedsScan:          false,
-		SnapshotID:         latest.ID,
+		SnapshotID:         current.ID,
 		PreviousSnapshotID: prevID,
-		SnapshotCreatedAt:  latest.CreatedAt,
+		SnapshotCreatedAt:  current.CreatedAt,
+		SnapshotScope:      current.EffectiveScope(),
+		SnapshotTargets:    current.Targets,
 		Items:              itemDTOs,
-		GrowthDirs:         buildGrowthDirs(home, latest.Scan.Dirs, deltas, 50),
+		GrowthDirs:         buildGrowthDirs(home, current.Scan.Dirs, deltas, 50),
 		History:            enrichHistory(home, hist.Entries),
 		Stats:              stats,
 	})

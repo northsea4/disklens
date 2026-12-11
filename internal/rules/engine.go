@@ -43,7 +43,7 @@ type ruleFile struct {
 type ReviewItem struct {
 	ID              string   `json:"id"`
 	RuleID          string   `json:"rule_id,omitempty"`
-	Source          string   `json:"source"` // builtin | artifact | orphan | agent
+	Source          string   `json:"source"` // builtin | artifact | orphan | agent | targeted
 	Title           string   `json:"title"`
 	Category        string   `json:"category"`
 	Risk            string   `json:"risk"`
@@ -412,6 +412,11 @@ func detectProjectArtifacts(home string, cfg *config.Config, dirMap map[string]s
 }
 
 func detectOrphanApps(home string, cfg *config.Config, snap *snapshot.Snapshot, dirMap map[string]scanner.DirEntry, deltas map[string]int64, covered map[string]bool) []ReviewItem {
+	// Targeted scans collect lightweight system context without indexing installed apps;
+	// skip orphan heuristics when InstalledApps is empty on a targeted snapshot to avoid false positives.
+	if snap.EffectiveScope() == snapshot.ScopeTargeted && len(snap.System.InstalledApps) == 0 {
+		return nil
+	}
 	instNames := make(map[string]bool)
 	instCompactNames := make(map[string]bool)
 	instBids := make(map[string]bool)
