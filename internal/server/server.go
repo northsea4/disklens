@@ -61,6 +61,13 @@ type Options struct {
 	OverviewFn func(home string, latest *snapshot.Snapshot) macos.SystemContext
 }
 
+type StatusResponse struct {
+	Status  string `json:"status"`
+	Version string `json:"version"`
+	Commit  string `json:"commit,omitempty"`
+	LANMode bool   `json:"lan_mode"`
+}
+
 type OverviewResponse struct {
 	Hostname        string            `json:"hostname"`
 	HomeDir         string            `json:"home_dir"`
@@ -212,6 +219,7 @@ func NewHandler(opts Options) (http.Handler, string, error) {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/overview", s.handleOverview)
 	mux.HandleFunc("/api/items", s.handleItems)
 	mux.HandleFunc("/api/plan", s.handlePlan)
@@ -437,6 +445,19 @@ func (s *server) collectOverview(home string, latest *snapshot.Snapshot) macos.S
 		sys.APFSSnapshots = macos.ListAPFSSnapshots()
 	}
 	return sys
+}
+
+func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+		return
+	}
+	writeJSON(w, http.StatusOK, StatusResponse{
+		Status:  "ok",
+		Version: s.opts.Version,
+		Commit:  s.opts.Commit,
+		LANMode: s.opts.LAN,
+	})
 }
 
 func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {

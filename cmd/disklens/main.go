@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -172,7 +176,9 @@ func newRootCmd(home string) *cobra.Command {
 		newScanCmd(home),
 		newStatusCmd(home),
 		newDossierCmd(home),
+		newFindingsCmd(home),
 		newImportFindingsCmd(),
+		newPlanCmd(home),
 		newIgnoreCmd(),
 		newServeCmd(home),
 		newApplyCmd(home),
@@ -571,7 +577,11 @@ func newStatusCmd(home string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			items, _ := rules.Evaluate(latest, deltas, cfg, ruleList)
+			items, covered := rules.Evaluate(latest, deltas, cfg, ruleList)
+			findingsDoc, err := loadFindingsDoc(flagDataDir)
+			if err != nil {
+				return err
+			}
 			cached, err := dossier.LoadFindings(flagDataDir)
 			if err != nil {
 				return err
@@ -597,17 +607,42 @@ func newStatusCmd(home string) *cobra.Command {
 				}
 			}
 
-			fmt.Printf("最新快照：%s（已保存 %d 份）\n", latest.ID, len(allFiles))
-			fmt.Printf("系统盘容量：已用 %.1f / %.1f GiB（%.1f%%），可用 %.1f GiB\n",
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "最新快照：%s（已保存 %d 份）\n", latest.ID, len(allFiles))
+			fmt.Fprintf(out, "系统盘容量：已用 %.1f / %.1f GiB（%.1f%%），可用 %.1f GiB\n",
 				float64(latest.System.RootDisk.UsedBytes)/gib,
 				float64(latest.System.RootDisk.TotalBytes)/gib,
 				latest.System.RootDisk.UsedPct,
 				float64(latest.System.RootDisk.FreeBytes)/gib,
 			)
-			fmt.Printf("评估条目：%d 项待审（安全可清 %.2f GiB · 需审/建议冷备 %.2f GiB），%d 项已忽略（%.2f GiB），%d 项膨胀唤醒\n",
+			fmt.Fprintf(out, "评估条目：%d 项待审（安全可清 %.2f GiB · 需审/建议冷备 %.2f GiB），%d 项已忽略（%.2f GiB），%d 项膨胀唤醒\n",
 				pendingCnt, float64(safeB)/gib, float64(revB)/gib, ignCnt, float64(ignB)/gib, wakeCnt)
 
-			fmt.Println("\n前 12 个待审候选项：")
+			keepCnt, suppressCnt := countFindingsFlags(findingsDoc.Entries)
+			if findingsDoc.Exists {
+				updated := findingsDoc.UpdatedAt
+				if updated == "" {
+					updated = "未知"
+				}
+				fmt.Fprintf(out, "取证结论：%d 条（更新时间：%s，其中 keep %d 条，suppress_review %d 条）\n",
+					len(findingsDoc.Entries), updated, keepCnt, suppressCnt)
+			} else {
+				fmt.Fprintf(out, "取证结论：0 条（尚未导入 findings.json）\n")
+			}
+
+			dos := dossier.BuildDossier(latest, deltas, covered, cached, 1000, 200*1024*1024, false, cfg.ScanInclude...)
+			var gapGB float64
+			for _, s := range dos.Suspects {
+				gapGB += s.PhysGB
+			}
+			if len(dos.Suspects) > 0 {
+				fmt.Fprintf(out, "取证缺口：%d 项未覆盖大目录/文件（>=200 MiB，合计 %.2f GiB），可运行 \"disklens dossier\" 取证\n",
+					len(dos.Suspects), gapGB)
+			} else {
+				fmt.Fprintf(out, "取证缺口：0 项未覆盖大目录/文件（>=200 MiB）\n")
+			}
+
+			fmt.Fprintln(out, "\n前 12 个待审候选项：")
 			shown := 0
 			for _, it := range items {
 				if it.Ignored && it.WakeReason == "" {
@@ -619,7 +654,7 @@ func newStatusCmd(home string) *cobra.Command {
 				} else if it.DeltaBytes < -50*1024*1024 {
 					deltaStr = fmt.Sprintf(" (%.2fG)", float64(it.DeltaBytes)/gib)
 				}
-				fmt.Printf("  %6.2f GiB%-10s [%s|%s] %s (%s)\n",
+				fmt.Fprintf(out, "  %6.2f GiB%-10s [%s|%s] %s (%s)\n",
 					float64(it.PhysBytes)/gib, deltaStr, formatRiskLabel(it.Risk), formatCostLabel(it.ReDownloadCost), it.Title, it.DisplayPath)
 				shown++
 				if shown >= 12 {
@@ -685,7 +720,8 @@ func newDossierCmd(home string) *cobra.Command {
 }
 
 func newImportFindingsCmd() *cobra.Command {
-	return &cobra.Command{
+	var replace bool
+	cmd := &cobra.Command{
 		Use:   "import-findings <findings.json>",
 		Short: "导入 AI Agent 的语义取证结论并持久化至跨快照缓存",
 		Args:  cobra.ExactArgs(1),
@@ -694,23 +730,715 @@ func newImportFindingsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var list []dossier.Finding
-			if err := json.Unmarshal(raw, &list); err != nil {
-				var wrapper struct {
-					Findings *[]dossier.Finding `json:"findings"`
-				}
-				if err2 := json.Unmarshal(raw, &wrapper); err2 != nil || wrapper.Findings == nil {
-					return fmt.Errorf("解析取证结论 JSON 失败（需为 JSON 数组或包含 \"findings\" 字段的对象）: %w", err)
-				}
-				list = *wrapper.Findings
-			}
-			if err := dossier.SaveFindings(flagDataDir, list); err != nil {
+			entries, err := parseFindingsInput(raw)
+			if err != nil {
 				return err
 			}
-			fmt.Printf("已导入 %d 条 Agent 取证结论至 %s\n", len(list), dossier.FindingsPath(flagDataDir))
+			out := cmd.OutOrStdout()
+			if !replace {
+				list := make([]dossier.Finding, 0, len(entries))
+				for _, e := range entries {
+					list = append(list, e.Finding)
+				}
+				if err := dossier.SaveFindings(flagDataDir, list); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "已导入 %d 条 Agent 取证结论至 %s\n", len(list), dossier.FindingsPath(flagDataDir))
+				return nil
+			}
+
+			now := time.Now()
+			deduped, err := deduplicateAndStampFindings(entries, now.Format(time.RFC3339))
+			if err != nil {
+				return err
+			}
+			backupPath, err := replaceFindingsFile(flagDataDir, deduped, now)
+			if err != nil {
+				return err
+			}
+			if backupPath != "" {
+				fmt.Fprintf(out, "已备份原取证结论至 %s，并以 %d 条结论原子替换 %s\n", backupPath, len(deduped), dossier.FindingsPath(flagDataDir))
+			} else {
+				fmt.Fprintf(out, "已以 %d 条 Agent 取证结论写入 %s\n", len(deduped), dossier.FindingsPath(flagDataDir))
+			}
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&replace, "replace", false, "完整校验后备份原 findings.json 并原子替换（默认为增量合并）")
+	return cmd
+}
+
+type parsedFindingEntry struct {
+	Finding        dossier.Finding
+	SuppressReview bool
+	Raw            json.RawMessage
+}
+
+type rawFindingsDoc struct {
+	Exists    bool
+	UpdatedAt string
+	TopFields map[string]json.RawMessage
+	Entries   []parsedFindingEntry
+}
+
+type findingsListJSON struct {
+	Path                string            `json:"path"`
+	Exists              bool              `json:"exists"`
+	UpdatedAt           string            `json:"updated_at"`
+	Total               int               `json:"total"`
+	KeepCount           int               `json:"keep_count"`
+	SuppressReviewCount int               `json:"suppress_review_count"`
+	ByRisk              map[string]int    `json:"by_risk"`
+	ByCategory          map[string]int    `json:"by_category"`
+	Findings            []json.RawMessage `json:"findings"`
+}
+
+func parseFindingRawEntry(raw json.RawMessage) (parsedFindingEntry, error) {
+	var f dossier.Finding
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return parsedFindingEntry{}, err
+	}
+	var extra struct {
+		SuppressReview bool `json:"suppress_review"`
+	}
+	if err := json.Unmarshal(raw, &extra); err != nil {
+		return parsedFindingEntry{}, err
+	}
+	cp := make(json.RawMessage, len(raw))
+	copy(cp, raw)
+	return parsedFindingEntry{
+		Finding:        f,
+		SuppressReview: extra.SuppressReview,
+		Raw:            cp,
+	}, nil
+}
+
+func parseFindingsInput(raw []byte) ([]parsedFindingEntry, error) {
+	var rawList []json.RawMessage
+	if err := json.Unmarshal(raw, &rawList); err != nil {
+		var wrapper struct {
+			Findings *[]json.RawMessage `json:"findings"`
+		}
+		if err2 := json.Unmarshal(raw, &wrapper); err2 != nil || wrapper.Findings == nil {
+			return nil, fmt.Errorf("解析取证结论 JSON 失败（需为 JSON 数组或包含 \"findings\" 字段的对象）: %w", err)
+		}
+		rawList = *wrapper.Findings
+	}
+	entries := make([]parsedFindingEntry, 0, len(rawList))
+	for i, itemRaw := range rawList {
+		e, err := parseFindingRawEntry(itemRaw)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 条取证结论格式无效: %w", i+1, err)
+		}
+		if strings.TrimSpace(e.Finding.Path) == "" {
+			return nil, fmt.Errorf("第 %d 条取证结论缺少 path 字段", i+1)
+		}
+		entries = append(entries, e)
+	}
+	return entries, nil
+}
+
+func loadFindingsDoc(dataDir string) (*rawFindingsDoc, error) {
+	p := dossier.FindingsPath(dataDir)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &rawFindingsDoc{
+				Exists:    false,
+				TopFields: make(map[string]json.RawMessage),
+				Entries:   []parsedFindingEntry{},
+			}, nil
+		}
+		return nil, fmt.Errorf("读取取证结论 %s 失败: %w", p, err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, fmt.Errorf("解析取证结论 %s 失败: %w", p, err)
+	}
+	if top == nil {
+		return nil, fmt.Errorf("解析取证结论 %s 失败: 顶层对象为空", p)
+	}
+	var updatedAt string
+	if rawUpdated, ok := top["updated_at"]; ok && string(rawUpdated) != "null" {
+		if err := json.Unmarshal(rawUpdated, &updatedAt); err != nil {
+			return nil, fmt.Errorf("解析取证结论 %s 的 updated_at 失败: %w", p, err)
+		}
+	}
+	var rawList []json.RawMessage
+	if rawFindings, ok := top["findings"]; ok && string(rawFindings) != "null" {
+		if err := json.Unmarshal(rawFindings, &rawList); err != nil {
+			return nil, fmt.Errorf("解析取证结论 %s 的 findings 数组失败: %w", p, err)
+		}
+	}
+	entries := make([]parsedFindingEntry, 0, len(rawList))
+	for i, itemRaw := range rawList {
+		e, err := parseFindingRawEntry(itemRaw)
+		if err != nil {
+			return nil, fmt.Errorf("解析取证结论 %s 第 %d 项失败: %w", p, i+1, err)
+		}
+		entries = append(entries, e)
+	}
+	return &rawFindingsDoc{
+		Exists:    true,
+		UpdatedAt: updatedAt,
+		TopFields: top,
+		Entries:   entries,
+	}, nil
+}
+
+func saveFindingsDoc(dataDir string, doc *rawFindingsDoc, now time.Time) error {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	top := make(map[string]json.RawMessage, len(doc.TopFields)+2)
+	for k, v := range doc.TopFields {
+		top[k] = v
+	}
+	updatedRaw, err := json.Marshal(now.Format(time.RFC3339))
+	if err != nil {
+		return err
+	}
+	top["updated_at"] = updatedRaw
+
+	sorted := make([]parsedFindingEntry, len(doc.Entries))
+	copy(sorted, doc.Entries)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Finding.Path < sorted[j].Finding.Path })
+
+	rawItems := make([]json.RawMessage, 0, len(sorted))
+	for _, e := range sorted {
+		rawItems = append(rawItems, e.Raw)
+	}
+	findingsRaw, err := json.Marshal(rawItems)
+	if err != nil {
+		return err
+	}
+	top["findings"] = findingsRaw
+
+	out, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(dossier.FindingsPath(dataDir), out)
+}
+
+func deduplicateAndStampFindings(entries []parsedFindingEntry, nowRFC3339 string) ([]parsedFindingEntry, error) {
+	byPath := make(map[string]parsedFindingEntry, len(entries))
+	for _, e := range entries {
+		if e.Finding.AnalyzedAt == "" {
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(e.Raw, &obj); err != nil {
+				return nil, err
+			}
+			tsRaw, err := json.Marshal(nowRFC3339)
+			if err != nil {
+				return nil, err
+			}
+			obj["analyzed_at"] = tsRaw
+			marshaled, err := json.Marshal(obj)
+			if err != nil {
+				return nil, err
+			}
+			e.Finding.AnalyzedAt = nowRFC3339
+			e.Raw = marshaled
+		}
+		byPath[e.Finding.Path] = e
+	}
+	out := make([]parsedFindingEntry, 0, len(byPath))
+	for _, e := range byPath {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Finding.Path < out[j].Finding.Path })
+	return out, nil
+}
+
+func uniqueFindingsBackupPath(findingsPath string, now time.Time) string {
+	base := fmt.Sprintf("%s.bak.%s", findingsPath, now.Format("20060102-150405"))
+	if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {
+		return base
+	}
+	for i := 1; i < 1000; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if _, err := os.Stat(cand); errors.Is(err, os.ErrNotExist) {
+			return cand
+		}
+	}
+	return fmt.Sprintf("%s-%d", base, now.UnixNano())
+}
+
+func replaceFindingsFile(dataDir string, entries []parsedFindingEntry, now time.Time) (string, error) {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return "", err
+	}
+	target := dossier.FindingsPath(dataDir)
+	var backupPath string
+	if existingRaw, err := os.ReadFile(target); err == nil {
+		backupPath = uniqueFindingsBackupPath(target, now)
+		if err := writeFileAtomic(backupPath, existingRaw); err != nil {
+			return "", fmt.Errorf("备份原取证结论至 %s 失败（已中止替换）: %w", backupPath, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("读取现有取证结论 %s 失败（已中止替换）: %w", target, err)
+	}
+
+	doc := &rawFindingsDoc{
+		Exists:    true,
+		TopFields: make(map[string]json.RawMessage),
+		Entries:   entries,
+	}
+	if err := saveFindingsDoc(dataDir, doc, now); err != nil {
+		return backupPath, err
+	}
+	return backupPath, nil
+}
+
+func countFindingsFlags(entries []parsedFindingEntry) (keepCnt, suppressCnt int) {
+	for _, e := range entries {
+		if strings.EqualFold(strings.TrimSpace(e.Finding.RecommendedAction), "keep") {
+			keepCnt++
+		}
+		if e.SuppressReview {
+			suppressCnt++
+		}
+	}
+	return keepCnt, suppressCnt
+}
+
+func expandHomePath(home, p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "~" {
+		return home
+	}
+	if strings.HasPrefix(trimmed, "~/") {
+		return filepath.Join(home, trimmed[2:])
+	}
+	return trimmed
+}
+
+func contractHomePath(home, p string) string {
+	clean := filepath.Clean(p)
+	cleanHome := filepath.Clean(home)
+	if cleanHome != "" && (clean == cleanHome || strings.HasPrefix(clean, cleanHome+string(os.PathSeparator))) {
+		return "~" + strings.TrimPrefix(clean, cleanHome)
+	}
+	return clean
+}
+
+func normalizePathForMatch(home, p string) string {
+	expanded := expandHomePath(home, p)
+	if expanded == "" {
+		return ""
+	}
+	clean := filepath.Clean(expanded)
+	if clean != "/" {
+		clean = strings.TrimRight(clean, string(os.PathSeparator))
+	}
+	return clean
+}
+
+func isAppBundleNoisePath(home, p string) bool {
+	norm := normalizePathForMatch(home, p)
+	if norm == "" || !strings.HasSuffix(strings.ToLower(norm), ".app") {
+		return false
+	}
+	sysApps := "/Applications"
+	userApps := normalizePathForMatch(home, filepath.Join(home, "Applications"))
+	return isStrictChildOf(norm, sysApps) || (userApps != "" && isStrictChildOf(norm, userApps))
+}
+
+func isStrictChildOf(path, parent string) bool {
+	if parent == "" || parent == "/" {
+		return false
+	}
+	return strings.HasPrefix(path, parent+string(os.PathSeparator))
+}
+
+func formatCountMap(m map[string]int) string {
+	if len(m) == 0 {
+		return "无"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func newFindingsCmd(home string) *cobra.Command {
+	findingsCmd := &cobra.Command{
+		Use:   "findings",
+		Short: "查看、维护与清理取证结论缓存（findings.json）",
+	}
+
+	var listJSON bool
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "列出已保存的取证结论统计摘要与明细",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			doc, err := loadFindingsDoc(flagDataDir)
+			if err != nil {
+				return err
+			}
+			keepCnt, suppressCnt := countFindingsFlags(doc.Entries)
+			byRisk := make(map[string]int)
+			byCategory := make(map[string]int)
+			rawItems := make([]json.RawMessage, 0, len(doc.Entries))
+
+			sorted := make([]parsedFindingEntry, len(doc.Entries))
+			copy(sorted, doc.Entries)
+			sort.Slice(sorted, func(i, j int) bool { return sorted[i].Finding.Path < sorted[j].Finding.Path })
+
+			for _, e := range sorted {
+				riskKey := strings.TrimSpace(e.Finding.Risk)
+				if riskKey == "" {
+					riskKey = "unknown"
+				}
+				byRisk[riskKey]++
+				catKey := strings.TrimSpace(e.Finding.Category)
+				if catKey == "" {
+					catKey = "未分类"
+				}
+				byCategory[catKey]++
+				rawItems = append(rawItems, e.Raw)
+			}
+
+			out := cmd.OutOrStdout()
+			if listJSON {
+				payload := findingsListJSON{
+					Path:                dossier.FindingsPath(flagDataDir),
+					Exists:              doc.Exists,
+					UpdatedAt:           doc.UpdatedAt,
+					Total:               len(sorted),
+					KeepCount:           keepCnt,
+					SuppressReviewCount: suppressCnt,
+					ByRisk:              byRisk,
+					ByCategory:          byCategory,
+					Findings:            rawItems,
+				}
+				enc, err := json.MarshalIndent(payload, "", "  ")
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(out, string(enc))
+				return nil
+			}
+
+			if !doc.Exists {
+				fmt.Fprintf(out, "取证结论文件尚未创建（%s，共 0 条）\n", dossier.FindingsPath(flagDataDir))
+				return nil
+			}
+			updated := doc.UpdatedAt
+			if updated == "" {
+				updated = "未知"
+			}
+			fmt.Fprintf(out, "取证结论文件：%s\n", dossier.FindingsPath(flagDataDir))
+			fmt.Fprintf(out, "总计：%d 条 · 更新时间：%s · keep：%d 条 · suppress_review：%d 条\n",
+				len(sorted), updated, keepCnt, suppressCnt)
+			fmt.Fprintf(out, "按风险分布：%s\n", formatCountMap(byRisk))
+			fmt.Fprintf(out, "按分类分布：%s\n", formatCountMap(byCategory))
+			if len(sorted) > 0 {
+				fmt.Fprintln(out, "\n明细列表：")
+				for _, e := range sorted {
+					tags := fmt.Sprintf("[%s|%s|%s]", formatRiskLabel(e.Finding.Risk), formatActionLabel(e.Finding.RecommendedAction), e.Finding.Category)
+					if e.SuppressReview {
+						tags += " [suppress_review]"
+					}
+					fmt.Fprintf(out, "  %s %s — %s\n", tags, e.Finding.Path, e.Finding.Title)
+				}
+			}
+			return nil
+		},
+	}
+	listCmd.Flags().BoolVar(&listJSON, "json", false, "以 JSON 格式输出取证结论汇总与明细")
+
+	var pruneApps bool
+	removeCmd := &cobra.Command{
+		Use:   "remove [路径...]",
+		Short: "按规范化路径或 --prune-apps 移除取证结论并原子写回",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !pruneApps && len(args) == 0 {
+				return fmt.Errorf("请至少指定一个待移除路径，或使用 --prune-apps 清理历史 App 噪音项")
+			}
+			doc, err := loadFindingsDoc(flagDataDir)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if !doc.Exists {
+				fmt.Fprintf(out, "取证结论文件不存在（%s），未移除任何条目\n", dossier.FindingsPath(flagDataDir))
+				return nil
+			}
+			targets := make(map[string]bool, len(args))
+			for _, raw := range args {
+				if norm := normalizePathForMatch(home, raw); norm != "" {
+					targets[norm] = true
+				}
+			}
+			kept := make([]parsedFindingEntry, 0, len(doc.Entries))
+			removed := 0
+			for _, e := range doc.Entries {
+				norm := normalizePathForMatch(home, e.Finding.Path)
+				if targets[norm] || (pruneApps && isAppBundleNoisePath(home, e.Finding.Path)) {
+					removed++
+					continue
+				}
+				kept = append(kept, e)
+			}
+			if removed == 0 {
+				fmt.Fprintf(out, "未匹配到可移除的取证结论（当前保留 %d 条）\n", len(kept))
+				return nil
+			}
+			doc.Entries = kept
+			if err := saveFindingsDoc(flagDataDir, doc, time.Now()); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "已移除 %d 条取证结论（剩余 %d 条），已原子写回 %s\n", removed, len(kept), dossier.FindingsPath(flagDataDir))
+			return nil
+		},
+	}
+	removeCmd.Flags().BoolVar(&pruneApps, "prune-apps", false, "移除历史 /Applications/*.app 与 ~/Applications/*.app 噪音项")
+
+	findingsCmd.AddCommand(listCmd, removeCmd)
+	return findingsCmd
+}
+
+func measurePhysicalBytes(targetPath string) (uint64, error) {
+	fi, err := os.Lstat(targetPath)
+	if err != nil {
+		return 0, err
+	}
+	if !fi.IsDir() {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Blocks > 0 {
+			return uint64(st.Blocks) * 512, nil
+		}
+		if fi.Size() > 0 {
+			return uint64(fi.Size()), nil
+		}
+		return 0, nil
+	}
+	type devIno struct {
+		dev int32
+		ino uint64
+	}
+	seen := make(map[devIno]bool)
+	var total uint64
+	err = filepath.WalkDir(targetPath, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrPermission) || errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			if !info.IsDir() && st.Nlink > 1 {
+				key := devIno{dev: st.Dev, ino: st.Ino}
+				if seen[key] {
+					return nil
+				}
+				seen[key] = true
+			}
+			if st.Blocks > 0 {
+				total += uint64(st.Blocks) * 512
+			}
+		} else if !info.IsDir() && info.Size() > 0 {
+			total += uint64(info.Size())
+		}
+		return nil
+	})
+	return total, err
+}
+
+func cliPlanEntryID(absPath string) string {
+	sum := sha256.Sum256([]byte(absPath))
+	return "cli-" + hex.EncodeToString(sum[:6])
+}
+
+func newPlanCmd(home string) *cobra.Command {
+	planCmd := &cobra.Command{
+		Use:   "plan",
+		Short: "管理清理计划（plan.json，仅写入计划，绝不删除文件）",
+	}
+
+	var action string
+	var title string
+	var note string
+	var backupRoot string
+
+	addCmd := &cobra.Command{
+		Use:   "add <路径...>",
+		Short: "将目标路径安全加入清理计划（强制红线校验，绝不删除文件）",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			action = strings.TrimSpace(action)
+			if action != plan.ActionTrash && action != plan.ActionBackupThenTrash {
+				return fmt.Errorf("无效的 --action 值 %q（仅支持 trash 或 backup_then_trash）", action)
+			}
+
+			// First validate and resolve every target path before mutating plan.json.
+			type resolvedTarget struct {
+				absPath     string
+				displayPath string
+				physBytes   uint64
+			}
+			seenTarget := make(map[string]bool, len(args))
+			targets := make([]resolvedTarget, 0, len(args))
+			for _, raw := range args {
+				expanded := expandHomePath(home, raw)
+				if expanded == "" {
+					return fmt.Errorf("目标路径不能为空")
+				}
+				absPath := expanded
+				if !filepath.IsAbs(absPath) {
+					var err error
+					absPath, err = filepath.Abs(absPath)
+					if err != nil {
+						return fmt.Errorf("解析路径 %q 失败: %w", raw, err)
+					}
+				}
+				absPath = filepath.Clean(absPath)
+				if err := executor.CheckRedline(home, absPath); err != nil {
+					return err
+				}
+				if _, err := os.Lstat(absPath); err != nil {
+					return fmt.Errorf("目标路径不存在或不可访问 %s: %w", raw, err)
+				}
+				if seenTarget[absPath] {
+					continue
+				}
+				seenTarget[absPath] = true
+				phys, err := measurePhysicalBytes(absPath)
+				if err != nil {
+					return fmt.Errorf("统计目标路径物理占用失败 %s: %w", absPath, err)
+				}
+				targets = append(targets, resolvedTarget{
+					absPath:     absPath,
+					displayPath: contractHomePath(home, absPath),
+					physBytes:   phys,
+				})
+			}
+
+			// Load existing plan.json strictly; never overwrite a corrupted plan.json.
+			p, exists, err := plan.LoadPlan(flagDataDir)
+			if exists && err != nil {
+				return fmt.Errorf("加载现有清理计划失败（拒绝覆写）: %w", err)
+			}
+			if p == nil {
+				p = &plan.Plan{Version: 1, Items: []plan.PlanEntry{}}
+			}
+
+			actionMode := "trash"
+			if action == plan.ActionBackupThenTrash {
+				actionMode = "backup_recommended"
+			}
+
+			added, updated := 0, 0
+			for _, t := range targets {
+				entryTitle := strings.TrimSpace(title)
+				if entryTitle == "" {
+					entryTitle = filepath.Base(t.absPath)
+				} else if len(targets) > 1 {
+					entryTitle = fmt.Sprintf("%s (%s)", entryTitle, filepath.Base(t.absPath))
+				}
+				if trimmedNote := strings.TrimSpace(note); trimmedNote != "" {
+					entryTitle = fmt.Sprintf("%s — %s", entryTitle, trimmedNote)
+				}
+
+				matchIdx := -1
+				for i, existing := range p.Items {
+					cPaths := plan.ConcretePaths(existing)
+					if len(cPaths) == 1 && normalizePathForMatch(home, cPaths[0]) == t.absPath {
+						matchIdx = i
+						break
+					}
+				}
+
+				if matchIdx >= 0 {
+					p.Items[matchIdx].Action = action
+					p.Items[matchIdx].ActionMode = actionMode
+					p.Items[matchIdx].Title = entryTitle
+					p.Items[matchIdx].DisplayPath = t.displayPath
+					p.Items[matchIdx].Paths = []string{t.absPath}
+					p.Items[matchIdx].PhysBytes = t.physBytes
+					if p.Items[matchIdx].Risk == "" {
+						p.Items[matchIdx].Risk = "review"
+					}
+					updated++
+					continue
+				}
+
+				id := cliPlanEntryID(t.absPath)
+				// Ensure no ID collision with existing items.
+				usedIDs := make(map[string]bool, len(p.Items))
+				for _, it := range p.Items {
+					usedIDs[it.ID] = true
+				}
+				if usedIDs[id] {
+					for suffix := 2; ; suffix++ {
+						cand := fmt.Sprintf("%s-%d", id, suffix)
+						if !usedIDs[cand] {
+							id = cand
+							break
+						}
+					}
+				}
+
+				p.Items = append(p.Items, plan.PlanEntry{
+					ID:          id,
+					Source:      "cli",
+					Title:       entryTitle,
+					Category:    "手动计划",
+					Action:      action,
+					ActionMode:  actionMode,
+					Risk:        "review",
+					DisplayPath: t.displayPath,
+					Paths:       []string{t.absPath},
+					PhysBytes:   t.physBytes,
+				})
+				added++
+			}
+
+			if trimmedRoot := strings.TrimSpace(backupRoot); trimmedRoot != "" {
+				resolvedRoot, err := executor.CheckBackupRoot(home, trimmedRoot, p)
+				if err != nil {
+					return err
+				}
+				p.BackupRoot = resolvedRoot
+			}
+
+			if err := plan.SavePlan(flagDataDir, p); err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "已写入清理计划 %s（新增 %d 项，更新 %d 项，当前计划共 %d 项）：\n",
+				plan.PlanPath(flagDataDir), added, updated, len(p.Items))
+			for _, t := range targets {
+				fmt.Fprintf(out, "  [%s] %s（物理占用 %s）\n", formatActionLabel(action), t.displayPath, formatBytes(t.physBytes))
+			}
+			fmt.Fprintln(out, "下一步：请先运行 \"disklens apply\" 预演核对精确路径清单，确认后再执行 \"disklens apply --apply\"。")
+			return nil
+		},
+	}
+
+	addCmd.Flags().StringVar(&action, "action", plan.ActionTrash, "清理动作：trash（移入废纸篓）或 backup_then_trash（先冷备再移入废纸篓）")
+	addCmd.Flags().StringVar(&title, "title", "", "计划条目标题（可选）")
+	addCmd.Flags().StringVar(&note, "note", "", "计划备注说明（可选，会附加到标题中）")
+	addCmd.Flags().StringVar(&backupRoot, "backup-root", "", "冷备目标目录（可选，供 backup_then_trash 使用）")
+
+	planCmd.AddCommand(addCmd)
+	return planCmd
 }
 
 func newIgnoreCmd() *cobra.Command {

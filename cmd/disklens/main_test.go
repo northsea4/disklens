@@ -616,3 +616,440 @@ func TestDossierCmdIncludesCustomScanIncludeRoots(t *testing.T) {
 		t.Fatalf("expected dossier to include custom scan_include child dir and big file, got suspects: %+v", dos.Suspects)
 	}
 }
+
+func TestFindingsListAndRemovePreservesUnknownFields(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	seedJSON := `{
+  "updated_at": "2026-12-11T10:00:00Z",
+  "custom_meta": "keep-me",
+  "findings": [
+    {
+      "path": "/Applications/SampleApp.app",
+      "title": "SampleApp",
+      "category": "应用程序",
+      "risk": "review",
+      "re_download_cost": "low",
+      "action_mode": "trash",
+      "recommended_action": "keep",
+      "explain": "已安装应用"
+    },
+    {
+      "path": "~/Applications/LocalTool.app",
+      "title": "LocalTool",
+      "category": "应用程序",
+      "risk": "review",
+      "re_download_cost": "low",
+      "action_mode": "trash",
+      "recommended_action": "keep",
+      "explain": "用户目录应用"
+    },
+    {
+      "path": "~/Library/Caches/SampleCache",
+      "title": "SampleCache",
+      "category": "缓存",
+      "risk": "safe",
+      "re_download_cost": "zero",
+      "action_mode": "trash",
+      "recommended_action": "trash",
+      "explain": "可重建缓存",
+      "custom_extra": 42
+    },
+    {
+      "path": "~/Library/Application Support/VendorTool",
+      "title": "VendorTool",
+      "category": "用户数据",
+      "risk": "review",
+      "re_download_cost": "high",
+      "action_mode": "backup_recommended",
+      "recommended_action": "keep",
+      "explain": "核心工具数据",
+      "suppress_review": true
+    }
+  ]
+}`
+	if err := os.WriteFile(dossier.FindingsPath(dataDir), []byte(seedJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origData := flagDataDir
+	defer func() { flagDataDir = origData }()
+
+	// 1. findings list --json
+	root := newRootCmd(home)
+	var jsonOut bytes.Buffer
+	root.SetOut(&jsonOut)
+	root.SetErr(&jsonOut)
+	root.SetArgs([]string{"--data-dir", dataDir, "findings", "list", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("findings list --json failed: %v", err)
+	}
+	var listRes findingsListJSON
+	if err := json.Unmarshal(jsonOut.Bytes(), &listRes); err != nil {
+		t.Fatalf("unmarshal findings list json failed: %v\n%s", err, jsonOut.String())
+	}
+	if listRes.Total != 4 || listRes.KeepCount != 3 || listRes.SuppressReviewCount != 1 {
+		t.Fatalf("unexpected findings list counts: %+v", listRes)
+	}
+	if listRes.UpdatedAt != "2026-12-11T10:00:00Z" || listRes.ByRisk["safe"] != 1 || listRes.ByRisk["review"] != 3 {
+		t.Fatalf("unexpected findings list metadata/risk: %+v", listRes)
+	}
+
+	// 2. findings list (human)
+	root = newRootCmd(home)
+	var textOut bytes.Buffer
+	root.SetOut(&textOut)
+	root.SetErr(&textOut)
+	root.SetArgs([]string{"--data-dir", dataDir, "findings", "list"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("findings list failed: %v", err)
+	}
+	if !strings.Contains(textOut.String(), "总计：4 条") || !strings.Contains(textOut.String(), "[suppress_review]") {
+		t.Fatalf("unexpected human findings list output:\n%s", textOut.String())
+	}
+
+	// 3. findings remove --prune-apps
+	root = newRootCmd(home)
+	var pruneOut bytes.Buffer
+	root.SetOut(&pruneOut)
+	root.SetErr(&pruneOut)
+	root.SetArgs([]string{"--data-dir", dataDir, "findings", "remove", "--prune-apps"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("findings remove --prune-apps failed: %v", err)
+	}
+	if !strings.Contains(pruneOut.String(), "已移除 2 条") {
+		t.Fatalf("expected 2 removed app entries, got:\n%s", pruneOut.String())
+	}
+
+	// Verify unknown top-level and per-entry fields preserved
+	afterRaw, err := os.ReadFile(dossier.FindingsPath(dataDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(afterRaw), `"custom_meta": "keep-me"`) {
+		t.Fatalf("expected unknown top-level field custom_meta preserved, got:\n%s", string(afterRaw))
+	}
+	if !strings.Contains(string(afterRaw), `"custom_extra": 42`) || !strings.Contains(string(afterRaw), `"suppress_review": true`) {
+		t.Fatalf("expected unknown entry fields preserved, got:\n%s", string(afterRaw))
+	}
+
+	// 4. findings remove by normalized absolute path (matching ~/... entry)
+	absCache := filepath.Join(home, "Library/Caches/SampleCache")
+	root = newRootCmd(home)
+	var rmOut bytes.Buffer
+	root.SetOut(&rmOut)
+	root.SetErr(&rmOut)
+	root.SetArgs([]string{"--data-dir", dataDir, "findings", "remove", absCache})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("findings remove path failed: %v", err)
+	}
+	if !strings.Contains(rmOut.String(), "已移除 1 条") {
+		t.Fatalf("expected 1 removed entry, got:\n%s", rmOut.String())
+	}
+
+	// 5. Corrupted findings.json must abort without overwriting
+	corruptContent := "{broken-json"
+	if err := os.WriteFile(dossier.FindingsPath(dataDir), []byte(corruptContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root = newRootCmd(home)
+	root.SetArgs([]string{"--data-dir", dataDir, "findings", "remove", "--prune-apps"})
+	if err := root.Execute(); err == nil {
+		t.Fatalf("expected findings remove to fail on corrupted findings.json")
+	}
+	gotCorrupt, _ := os.ReadFile(dossier.FindingsPath(dataDir))
+	if string(gotCorrupt) != corruptContent {
+		t.Fatalf("corrupted findings.json must not be overwritten")
+	}
+}
+
+func TestImportFindingsReplaceBacksUpAndValidates(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	original := `{"updated_at":"2026-12-01T00:00:00Z","findings":[{"path":"~/old","title":"Old","category":"其他","risk":"review","re_download_cost":"low","action_mode":"trash","recommended_action":"keep","explain":"old"}]}`
+	if err := os.WriteFile(dossier.FindingsPath(dataDir), []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origData := flagDataDir
+	defer func() { flagDataDir = origData }()
+
+	// Invalid input must fail BEFORE backing up or modifying existing findings.json
+	badFile := filepath.Join(tmp, "bad.json")
+	if err := os.WriteFile(badFile, []byte(`[{"title":"missing-path"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := newRootCmd(home)
+	root.SetArgs([]string{"--data-dir", dataDir, "import-findings", "--replace", badFile})
+	if err := root.Execute(); err == nil {
+		t.Fatalf("expected import-findings --replace to reject entry missing path")
+	}
+	stillOrig, _ := os.ReadFile(dossier.FindingsPath(dataDir))
+	if string(stillOrig) != original {
+		t.Fatalf("original findings.json must remain untouched on invalid input")
+	}
+	baks, _ := filepath.Glob(filepath.Join(dataDir, "findings.json.bak.*"))
+	if len(baks) != 0 {
+		t.Fatalf("expected no backup file on validation failure, got %v", baks)
+	}
+
+	// Valid input backs up old findings.json and atomically replaces it
+	goodFile := filepath.Join(tmp, "good.json")
+	if err := os.WriteFile(goodFile, []byte(`[
+		{"path":"~/Library/Caches/NewOne","title":"NewOne","category":"缓存","risk":"safe","re_download_cost":"zero","action_mode":"trash","recommended_action":"trash","explain":"new","suppress_review":true}
+	]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root = newRootCmd(home)
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--data-dir", dataDir, "import-findings", "--replace", goodFile})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("import-findings --replace failed: %v", err)
+	}
+
+	baks, _ = filepath.Glob(filepath.Join(dataDir, "findings.json.bak.*"))
+	if len(baks) != 1 {
+		t.Fatalf("expected 1 backup file, got %v", baks)
+	}
+	bakBytes, err := os.ReadFile(baks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(bakBytes) != original {
+		t.Fatalf("backup content mismatch: got %s", string(bakBytes))
+	}
+
+	doc, err := loadFindingsDoc(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Entries) != 1 || doc.Entries[0].Finding.Path != "~/Library/Caches/NewOne" || !doc.Entries[0].SuppressReview {
+		t.Fatalf("unexpected replaced findings doc: %+v", doc.Entries)
+	}
+}
+
+func TestPlanAddMergeRedlineAndCorruptedGuard(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	targetDir := filepath.Join(home, "Library/Caches/TestPkg")
+	backupDir := filepath.Join(tmp, "cold-backups")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeNonZeroFile(t, filepath.Join(targetDir, "payload.bin"), 64*1024)
+
+	// Seed an existing plan item that MUST be preserved
+	if err := plan.SavePlan(dataDir, &plan.Plan{
+		Version: 1,
+		Items: []plan.PlanEntry{
+			{
+				ID:          "existing-item",
+				Title:       "Existing",
+				Action:      plan.ActionTrash,
+				DisplayPath: "~/Library/Caches/OldPkg",
+				Paths:       []string{filepath.Join(home, "Library/Caches/OldPkg")},
+				PhysBytes:   4096,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	origData := flagDataDir
+	defer func() { flagDataDir = origData }()
+
+	// 1. Add target via ~ path
+	root := newRootCmd(home)
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{
+		"--data-dir", dataDir,
+		"plan", "add", "~/Library/Caches/TestPkg",
+		"--action", "trash",
+		"--title", "测试缓存包",
+		"--note", "可重建",
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("plan add failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "disklens apply") {
+		t.Fatalf("expected apply dry-run hint in output:\n%s", out.String())
+	}
+	if _, err := os.Lstat(targetDir); err != nil {
+		t.Fatalf("plan add must never delete target directory: %v", err)
+	}
+
+	p, exists, err := plan.LoadPlan(dataDir)
+	if err != nil || !exists {
+		t.Fatalf("load plan failed: exists=%v err=%v", exists, err)
+	}
+	if len(p.Items) != 2 {
+		t.Fatalf("expected 2 items (existing + new), got %d: %+v", len(p.Items), p.Items)
+	}
+	if p.Items[0].ID != "existing-item" {
+		t.Fatalf("existing plan item was not preserved: %+v", p.Items)
+	}
+	if p.Items[1].PhysBytes == 0 || p.Items[1].Action != plan.ActionTrash || !strings.Contains(p.Items[1].Title, "测试缓存包") || !strings.Contains(p.Items[1].Title, "可重建") {
+		t.Fatalf("unexpected added plan item: %+v", p.Items[1])
+	}
+
+	// 2. Idempotent update on same path with backup_then_trash + --backup-root
+	root = newRootCmd(home)
+	out.Reset()
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{
+		"--data-dir", dataDir,
+		"plan", "add", targetDir,
+		"--action", "backup_then_trash",
+		"--backup-root", backupDir,
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("plan add idempotent update failed: %v", err)
+	}
+	p, _, err = plan.LoadPlan(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Items) != 2 {
+		t.Fatalf("expected idempotent update to keep 2 items, got %d", len(p.Items))
+	}
+	if p.Items[1].Action != plan.ActionBackupThenTrash || p.BackupRoot != backupDir {
+		t.Fatalf("expected updated action and backup_root, got item=%+v backup_root=%q", p.Items[1], p.BackupRoot)
+	}
+
+	// 3. Redline path (~/.ssh) must be rejected
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root = newRootCmd(home)
+	root.SetArgs([]string{"--data-dir", dataDir, "plan", "add", "~/.ssh"})
+	if err := root.Execute(); err == nil {
+		t.Fatalf("expected plan add to reject redline ~/.ssh")
+	}
+
+	// 4. Nonexistent path must be rejected
+	root = newRootCmd(home)
+	root.SetArgs([]string{"--data-dir", dataDir, "plan", "add", "~/Library/Caches/DoesNotExist"})
+	if err := root.Execute(); err == nil {
+		t.Fatalf("expected plan add to reject nonexistent path")
+	}
+
+	// 5. Corrupted plan.json must abort without overwriting
+	corruptPlan := "{corrupt-plan"
+	if err := os.WriteFile(plan.PlanPath(dataDir), []byte(corruptPlan), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root = newRootCmd(home)
+	root.SetArgs([]string{"--data-dir", dataDir, "plan", "add", targetDir})
+	if err := root.Execute(); err == nil {
+		t.Fatalf("expected plan add to fail on corrupted plan.json")
+	}
+	gotCorrupt, _ := os.ReadFile(plan.PlanPath(dataDir))
+	if string(gotCorrupt) != corruptPlan {
+		t.Fatalf("corrupted plan.json must not be overwritten")
+	}
+}
+
+func TestStatusShowsFindingsSummaryAndDossierGap(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Save(cfgPath, config.DefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+
+	const mb = uint64(1024 * 1024)
+	uncoveredDir := filepath.Join(home, "CustomData/UncoveredDataset")
+	if _, err := snapshot.Save(dataDir, &snapshot.Snapshot{
+		ID:     "2026-12-11T12-00-00",
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: filepath.Join(home, "CustomData"), Phys: 500 * mb, Files: 20},
+				{Path: uncoveredDir, Phys: 500 * mb, Files: 20},
+			},
+		},
+	}, 5); err != nil {
+		t.Fatal(err)
+	}
+
+	findingsJSON := `{
+  "updated_at": "2026-12-11T11:30:00Z",
+  "findings": [
+    {
+      "path": "~/Library/Caches/CoveredOne",
+      "title": "CoveredOne",
+      "category": "缓存",
+      "risk": "safe",
+      "re_download_cost": "zero",
+      "action_mode": "trash",
+      "recommended_action": "trash",
+      "explain": "cache"
+    },
+    {
+      "path": "~/Library/Application Support/KnownKeep",
+      "title": "KnownKeep",
+      "category": "用户数据",
+      "risk": "review",
+      "re_download_cost": "high",
+      "action_mode": "backup_recommended",
+      "recommended_action": "keep",
+      "explain": "keep",
+      "suppress_review": true
+    }
+  ]
+}`
+	if err := os.WriteFile(dossier.FindingsPath(dataDir), []byte(findingsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origCfg, origData := flagConfig, flagDataDir
+	defer func() {
+		flagConfig, flagDataDir = origCfg, origData
+	}()
+
+	root := newRootCmd(home)
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--config", cfgPath, "--data-dir", dataDir, "status"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("status command failed: %v", err)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"取证结论：2 条（更新时间：2026-12-11T11:30:00Z，其中 keep 1 条，suppress_review 1 条）",
+		"取证缺口：1 项未覆盖大目录/文件（>=200 MiB",
+		"disklens dossier",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected status output to contain %q, got:\n%s", want, text)
+		}
+	}
+}

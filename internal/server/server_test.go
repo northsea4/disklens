@@ -297,6 +297,28 @@ func TestOverviewPlanLimitAndQR(t *testing.T) {
 		t.Fatalf("expected app version metadata in overview, got version=%q commit=%q", ov.AppVersion, ov.AppCommit)
 	}
 
+	// GET /api/status exposes running server version & commit
+	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var st StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Status != "ok" || st.Version != "v0.1.0-test" || st.Commit != "abc1234" || st.LANMode {
+		t.Fatalf("unexpected /api/status response: %+v", st)
+	}
+	// POST /api/status rejected with 405
+	req = httptest.NewRequest(http.MethodPost, "/api/status", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/status, got %d", rec.Code)
+	}
+
 	// Plan > 2 MiB rejected with 413
 	huge := `{"version":1,"items":[{"id":"x","title":"` + strings.Repeat("a", (2<<20)+100) + `","action":"keep","path":"~/a"}]}`
 	req = httptest.NewRequest(http.MethodPost, "/api/plan", strings.NewReader(huge))
