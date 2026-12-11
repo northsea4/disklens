@@ -18,3 +18,4 @@ internal/server/dist/*
 .idea/
 .vscode/
 *.log
+Makefile.local

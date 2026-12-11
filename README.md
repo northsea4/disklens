@@ -202,6 +202,13 @@ make build
 # 安装到 ~/.local/bin/disklens（可通过 INSTALL_DIR=/usr/local/bin 覆盖）
 make install
 
+# 一键安装 CLI + 同步本地 Skill + 常见路径只读漂移巡检
+make install-all
+
+# 仅同步本地 Skill（支持指定多个目录或软链模式）
+make install-skill SKILL_DIRS="$HOME/.agents/skills/disklens $HOME/.claude/skills/disklens"
+make install-skill SKILL_MODE=link
+
 # 或开发期软链到 ~/.local/bin/disklens（后续重新构建自动生效）
 make link
 
@@ -213,6 +220,16 @@ CGO_ENABLED=1 go test -race ./...
 # 卸载
 make uninstall
 ```
+
+> **按个人习惯定制本地同步（`Makefile.local`）**：仓库已忽略 `Makefile.local` 且主 `Makefile` 会自动加载它。你可以新建 `Makefile.local` 持久化本机的 `INSTALL_DIR`、`SKILL_DIRS`、`SKILL_MODE` 或自定义同步命令 `SKILL_SYNC_CMD`（设置后 `make install-skill` / `make install-all` 将改为执行该命令），例如：
+>
+> ```makefile
+> # 示例 1：同步到多个 Agent 目录
+> SKILL_DIRS = $(HOME)/.agents/skills/disklens $(HOME)/.claude/skills/disklens
+>
+> # 示例 2：使用自定义 Skill 管理器（如 skills-manager-cli）
+> # SKILL_SYNC_CMD = $(HOME)/.skills-manager/bin/skills-manager-cli skills update disklens
+> ```
 
 ## 相关文档
 
