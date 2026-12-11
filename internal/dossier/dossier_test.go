@@ -513,3 +513,175 @@ func TestMergeFindingsAndBuildDossierUnderVarFoldersHome(t *testing.T) {
 		t.Fatalf("expected cached file under /var/folders home to be filtered from dossier, got %+v", d.Suspects)
 	}
 }
+
+func TestBuildDossierExcludesInstalledAppBundlesAndPreservesNonAppDirs(t *testing.T) {
+	home := "/Users/alice"
+	snap := &snapshot.Snapshot{
+		ID:     "snap-apps",
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: "/Applications", Phys: 20 << 30, Files: 500, MTime: 1700000000},
+				{Path: "/Applications/Xcode.app", Phys: 12 << 30, Files: 300, MTime: 1700000000},
+				{Path: "/Applications/Utilities/CustomTool.app", Phys: 2 << 30, Files: 40, MTime: 1700000000},
+				{Path: filepath.Join(home, "Applications/MyUserApp.app"), Phys: 1 << 30, Files: 20, MTime: 1700000000},
+				{Path: "/Applications/LargeToolData", Phys: 3 << 30, Files: 80, MTime: 1700000000},
+			},
+		},
+	}
+
+	d := BuildDossier(snap, map[string]int64{}, nil, nil, 10, 200<<20, false, "/Applications/Utilities", "~/Applications")
+	if len(d.Suspects) != 1 || d.Suspects[0].Path != "/Applications/LargeToolData" {
+		t.Fatalf("expected only non-.app dir /Applications/LargeToolData in suspects, got %+v", d.Suspects)
+	}
+	for _, kw := range []string{"/Applications/*.app", "suppress_review", "file"} {
+		if !strings.Contains(d.Instructions, kw) {
+			t.Fatalf("expected Instructions to contain %q, got %q", kw, d.Instructions)
+		}
+	}
+}
+
+func TestBuildDossierOrphanDetectionSkipsSystemAndVendorSubdirs(t *testing.T) {
+	home := "/Users/alice"
+	citroVendor := filepath.Join(home, "Library/Application Support/Citro Labs")
+	citroChild := filepath.Join(citroVendor, "ego lite")
+	safariContainer := filepath.Join(home, "Library/Containers/com.apple.Safari")
+	appleGroup := filepath.Join(home, "Library/Group Containers/group.com.apple.notes")
+	ghostDir := filepath.Join(home, "Library/Application Support/UninstalledGhost")
+
+	snap := &snapshot.Snapshot{
+		ID: "snap-orphan",
+		System: macos.SystemContext{
+			HomeDir: home,
+			InstalledApps: []macos.InstalledApp{
+				{Name: "EgoLite", DisplayName: "ego lite", BundleID: "com.example.browser"},
+			},
+		},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: citroVendor, Phys: 1500 << 20, Files: 80, MTime: 1700000000},
+				{Path: citroChild, Phys: 1400 << 20, Files: 75, MTime: 1700000000},
+				{Path: safariContainer, Phys: 2 << 30, Files: 100, MTime: 1700000000},
+				{Path: appleGroup, Phys: 1 << 30, Files: 60, MTime: 1700000000},
+				{Path: ghostDir, Phys: 800 << 20, Files: 40, MTime: 1700000000},
+			},
+		},
+	}
+
+	d := BuildDossier(snap, map[string]int64{}, nil, nil, 10, 200<<20, false)
+	byPath := make(map[string]Suspect, len(d.Suspects))
+	for _, s := range d.Suspects {
+		byPath[s.Path] = s
+	}
+
+	if s, ok := byPath["~/Library/Containers/com.apple.Safari"]; !ok || s.SuspectedOrphan {
+		t.Fatalf("expected com.apple.Safari SuspectedOrphan=false, got %+v (ok=%v)", s, ok)
+	}
+	if s, ok := byPath["~/Library/Group Containers/group.com.apple.notes"]; !ok || s.SuspectedOrphan {
+		t.Fatalf("expected group.com.apple.notes SuspectedOrphan=false, got %+v (ok=%v)", s, ok)
+	}
+	if s, ok := byPath["~/Library/Application Support/Citro Labs"]; !ok || s.SuspectedOrphan || len(s.MatchedAppsHint) == 0 {
+		t.Fatalf("expected Citro Labs vendor dir matched via 1-level child ego lite with SuspectedOrphan=false, got %+v (ok=%v)", s, ok)
+	}
+	if s, ok := byPath["~/Library/Application Support/UninstalledGhost"]; !ok || !s.SuspectedOrphan {
+		t.Fatalf("expected UninstalledGhost SuspectedOrphan=true, got %+v (ok=%v)", s, ok)
+	}
+}
+
+func TestSuppressReviewCoversDossierAndHidesReviewCard(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := SaveFindings(dataDir, []Finding{
+		{
+			Path:           "~/dev/local-toolchain/sdk",
+			Title:          "Core SDK",
+			Category:       "工具链",
+			Risk:           "review",
+			ReDownloadCost: "high",
+			ActionMode:     "backup_recommended",
+			Explain:        "Core toolchain, suppress from review board",
+			SuppressReview: true,
+		},
+		{
+			Path:           "~/Library/Application Support/VerifiedVendor",
+			Title:          "Verified Vendor Data",
+			Category:       "应用数据",
+			Risk:           "review",
+			ReDownloadCost: "high",
+			ActionMode:     "backup_recommended",
+			Explain:        "Active app vendor dir",
+			SuppressReview: true,
+		},
+		{
+			Path:              "~/dev/visible/cache",
+			Title:             "Visible Cache",
+			Category:          "缓存",
+			Risk:              "safe",
+			ReDownloadCost:    "zero",
+			ActionMode:        "trash",
+			RecommendedAction: "trash",
+			Explain:           "Normal visible finding",
+		},
+	}); err != nil {
+		t.Fatalf("SaveFindings failed: %v", err)
+	}
+
+	loaded, err := LoadFindings(dataDir)
+	if err != nil {
+		t.Fatalf("LoadFindings failed: %v", err)
+	}
+	if !loaded["~/dev/local-toolchain/sdk"].SuppressReview {
+		t.Fatalf("expected SuppressReview=true to persist through SaveFindings/LoadFindings")
+	}
+	if loaded["~/dev/visible/cache"].SuppressReview {
+		t.Fatalf("expected SuppressReview=false by default")
+	}
+
+	home := "/Users/alice"
+	sdkPath := filepath.Join(home, "dev/local-toolchain/sdk")
+	vendorPath := filepath.Join(home, "Library/Application Support/VerifiedVendor")
+	visiblePath := filepath.Join(home, "dev/visible/cache")
+	unexplainedPath := filepath.Join(home, "dev/other/unexplained")
+
+	snap := &snapshot.Snapshot{
+		ID:     "snap-suppress",
+		System: macos.SystemContext{HomeDir: home},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: sdkPath, Phys: 4 << 30, Files: 200, MTime: 1700000000},
+				{Path: vendorPath, Phys: 2 << 30, Files: 100, MTime: 1700000000},
+				{Path: visiblePath, Phys: 1 << 30, Files: 50, MTime: 1700000000},
+				{Path: unexplainedPath, Phys: 1500 << 20, Files: 60, MTime: 1700000000},
+			},
+			LargeFiles: []scanner.FileEntry{
+				{Path: filepath.Join(sdkPath, "huge.bin"), Phys: 2 << 30, MTime: 1700000000},
+			},
+		},
+	}
+
+	// BuildDossier must treat suppressed findings as covered (not emitted again)
+	d := BuildDossier(snap, map[string]int64{}, nil, loaded, 10, 200<<20, false)
+	if len(d.Suspects) != 1 || d.Suspects[0].Path != "~/dev/other/unexplained" {
+		t.Fatalf("expected only ~/dev/other/unexplained in dossier, got %+v", d.Suspects)
+	}
+
+	// MergeFindings must hide both standalone suppressed findings and suppressed orphan cards
+	baseItems := []rules.ReviewItem{
+		{
+			ID:             "orphan-verified-vendor",
+			RuleID:         "suspected-orphan",
+			Source:         "orphan",
+			Title:          "疑似卸载残留: VerifiedVendor",
+			DisplayPath:    "~/Library/Application Support/VerifiedVendor",
+			Paths:          []string{"~/Library/Application Support/VerifiedVendor"},
+			PhysBytes:      2 << 30,
+			ReDownloadCost: "high",
+			Risk:           "review",
+			ActionMode:     "backup_recommended",
+			DefaultAction:  "keep",
+		},
+	}
+	merged := MergeFindings(baseItems, snap, map[string]int64{}, config.DefaultConfig(), loaded)
+	if len(merged) != 1 || merged[0].DisplayPath != "~/dev/visible/cache" {
+		t.Fatalf("expected only ~/dev/visible/cache in ReviewItems (suppressed items hidden), got %+v", merged)
+	}
+}

@@ -1,6 +1,8 @@
 package rules
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -251,5 +253,103 @@ func TestResolveRulePathsUsesSnapshotWithoutHostFS(t *testing.T) {
 	oItems, _ := Evaluate(orphanSnap, map[string]int64{}, config.DefaultConfig(), nil)
 	if len(oItems) != 2 || oItems[0].ID == oItems[1].ID {
 		t.Fatalf("expected distinct orphan IDs for long names, got %+v", oItems)
+	}
+}
+
+func TestDetectOrphanAppsVendorSubdirBundleIDAndConservativeCost(t *testing.T) {
+	home := t.TempDir()
+	// Create a real vendor subdir on disk that is not listed in snap.Scan.Dirs
+	diskVendor := filepath.Join(home, "Library/Application Support/DiskVendor")
+	if err := os.MkdirAll(filepath.Join(diskVendor, "Ego Lite"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	citroVendor := filepath.Join(home, "Library/Application Support/Citro Labs")
+	citroChild := filepath.Join(citroVendor, "ego lite")
+	acmeVendor := filepath.Join(home, "Library/Application Support/AcmeSoft")
+	shortDir := filepath.Join(home, "Library/Application Support/go")
+	genericLabs := filepath.Join(home, "Library/Application Support/Labs")
+	ghostDir := filepath.Join(home, "Library/Application Support/OldGhostApp")
+	appleContainer := filepath.Join(home, "Library/Containers/com.apple.Safari")
+
+	snap := &snapshot.Snapshot{
+		System: macos.SystemContext{
+			HomeDir: home,
+			InstalledApps: []macos.InstalledApp{
+				{Name: "EgoLite", DisplayName: "ego lite", BundleID: "com.example.browser"},
+				{Name: "StudioApp", BundleID: "com.acmesoft.labs"},
+				{Name: "Google Chrome", BundleID: "com.google.Chrome"},
+			},
+		},
+		Scan: scanner.ScanResult{
+			Dirs: []scanner.DirEntry{
+				{Path: citroVendor, Phys: 600 << 20, Files: 80, MTime: 1700000000},
+				{Path: citroChild, Phys: 550 << 20, Files: 75, MTime: 1700000000},
+				{Path: diskVendor, Phys: 400 << 20, Files: 50, MTime: 1700000000},
+				{Path: acmeVendor, Phys: 350 << 20, Files: 40, MTime: 1700000000},
+				{Path: shortDir, Phys: 300 << 20, Files: 30, MTime: 1700000000},
+				{Path: genericLabs, Phys: 280 << 20, Files: 25, MTime: 1700000000},
+				{Path: ghostDir, Phys: 500 << 20, Files: 60, MTime: 1700000000},
+				{Path: appleContainer, Phys: 900 << 20, Files: 100, MTime: 1700000000},
+			},
+		},
+	}
+
+	items, _ := Evaluate(snap, map[string]int64{}, config.DefaultConfig(), nil)
+	byPath := make(map[string]ReviewItem, len(items))
+	for _, it := range items {
+		byPath[it.DisplayPath] = it
+	}
+
+	for _, mustNotFlag := range []string{
+		"~/Library/Application Support/Citro Labs",
+		"~/Library/Application Support/DiskVendor",
+		"~/Library/Application Support/AcmeSoft",
+		"~/Library/Containers/com.apple.Safari",
+	} {
+		if it, found := byPath[mustNotFlag]; found {
+			t.Fatalf("expected %s NOT to be flagged as orphan, got %+v", mustNotFlag, it)
+		}
+	}
+
+	// Short folder "go" (<4 chars) and generic segment "Labs" must not falsely match
+	if _, found := byPath["~/Library/Application Support/go"]; !found {
+		t.Fatalf("expected short folder ~/Library/Application Support/go not to falsely match Google Chrome")
+	}
+	if _, found := byPath["~/Library/Application Support/Labs"]; !found {
+		t.Fatalf("expected generic segment ~/Library/Application Support/Labs not to falsely match com.acmesoft.labs")
+	}
+
+	ghost, ok := byPath["~/Library/Application Support/OldGhostApp"]
+	if !ok {
+		t.Fatalf("expected OldGhostApp to be flagged as orphan, got %+v", items)
+	}
+	if ghost.ReDownloadCost != "high" || ghost.ReDownloadCost == "zero" {
+		t.Fatalf("expected orphan ReDownloadCost to be conservative 'high', got %q", ghost.ReDownloadCost)
+	}
+	if !strings.Contains(ghost.Explain, "厂商目录") || !strings.Contains(ghost.Explain, "核实") {
+		t.Fatalf("expected orphan Explain to warn about vendor/user data, got %q", ghost.Explain)
+	}
+}
+
+func TestDockerPruneExplainClarifiesScope(t *testing.T) {
+	all, err := LoadAll("")
+	if err != nil {
+		t.Fatalf("LoadAll failed: %v", err)
+	}
+	var found *Rule
+	for i := range all {
+		if all[i].ID == "docker-prune" {
+			found = &all[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("docker-prune builtin rule not found")
+	}
+	for _, kw := range []string{"绝不删除", "镜像", "数据卷", "BuildKit", "已停止容器", "虚拟磁盘总占用", "并非本次命令的净回收量"} {
+		if !strings.Contains(found.Explain, kw) {
+			t.Fatalf("expected docker-prune explain to contain %q, got %q", kw, found.Explain)
+		}
 	}
 }

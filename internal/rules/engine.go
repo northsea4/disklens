@@ -413,41 +413,111 @@ func detectProjectArtifacts(home string, cfg *config.Config, dirMap map[string]s
 
 func detectOrphanApps(home string, cfg *config.Config, snap *snapshot.Snapshot, dirMap map[string]scanner.DirEntry, deltas map[string]int64, covered map[string]bool) []ReviewItem {
 	instNames := make(map[string]bool)
+	instCompactNames := make(map[string]bool)
 	instBids := make(map[string]bool)
+	instBidSegs := make(map[string]bool)
+
 	for _, a := range snap.System.InstalledApps {
-		instNames[strings.ToLower(a.Name)] = true
-		if a.DisplayName != "" {
-			instNames[strings.ToLower(a.DisplayName)] = true
+		if nl := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a.Name), ".app")); nl != "" {
+			instNames[nl] = true
+			if cn := compactAppToken(nl); cn != "" {
+				instCompactNames[cn] = true
+			}
 		}
-		if a.BundleID != "" {
-			instBids[strings.ToLower(a.BundleID)] = true
+		if dl := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a.DisplayName), ".app")); dl != "" {
+			instNames[dl] = true
+			if cd := compactAppToken(dl); cd != "" {
+				instCompactNames[cd] = true
+			}
+		}
+		if bl := strings.ToLower(strings.TrimSpace(a.BundleID)); bl != "" {
+			instBids[bl] = true
+			parts := strings.Split(bl, ".")
+			for i := 1; i < len(parts); i++ {
+				seg := compactAppToken(parts[i])
+				if len(seg) >= 4 && !isGenericBundleSegment(seg) {
+					instBidSegs[seg] = true
+				}
+			}
 		}
 	}
 
 	isInstalled := func(folderName, localized string) bool {
-		fl := strings.ToLower(folderName)
-		ll := strings.ToLower(localized)
-		if strings.HasPrefix(fl, "com.apple.") || fl == "apple" || fl == "cloudkit" || fl == "crashreporter" || fl == "mobilesync" {
+		fl := strings.ToLower(strings.TrimSpace(folderName))
+		ll := strings.ToLower(strings.TrimSpace(localized))
+		if fl == "" {
+			return false
+		}
+		if isSystemLibraryEntry(fl) {
 			return true
 		}
-		if instBids[fl] || instNames[fl] || (ll != "" && instNames[ll]) {
+		cfl := compactAppToken(fl)
+		cll := compactAppToken(ll)
+		if instBids[fl] || instNames[fl] || (cfl != "" && instCompactNames[cfl]) ||
+			(ll != "" && (instNames[ll] || (cll != "" && instCompactNames[cll]))) {
 			return true
 		}
 		for bid := range instBids {
-			if len(bid) >= 5 && (strings.Contains(fl, bid) || strings.Contains(bid, fl)) {
+			if (len(bid) >= 5 && strings.Contains(fl, bid)) || (len(fl) >= 5 && strings.Contains(bid, fl)) {
 				return true
 			}
 		}
 		for nm := range instNames {
-			if len(nm) >= 4 && (strings.Contains(fl, nm) || strings.Contains(nm, fl)) {
+			if (len(nm) >= 4 && strings.Contains(fl, nm)) || (len(fl) >= 4 && strings.Contains(nm, fl)) {
 				return true
+			}
+		}
+		if len(cfl) >= 4 {
+			for cnm := range instCompactNames {
+				if len(cnm) >= 4 && (strings.Contains(cfl, cnm) || strings.Contains(cnm, cfl)) {
+					return true
+				}
+			}
+			for seg := range instBidSegs {
+				if cfl == seg || strings.Contains(cfl, seg) || strings.Contains(seg, cfl) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	appSupportBase := filepath.Join(home, "Library/Application Support")
+	appSupportPrefix := appSupportBase + "/"
+	appSupportChildren := make(map[string][]string)
+	for dp := range dirMap {
+		if !strings.HasPrefix(dp, appSupportPrefix) {
+			continue
+		}
+		parent := filepath.Dir(dp)
+		if filepath.Dir(parent) == appSupportBase {
+			appSupportChildren[parent] = append(appSupportChildren[parent], filepath.Base(dp))
+		}
+	}
+
+	hasInstalledChild := func(dirPath string) bool {
+		seen := make(map[string]bool)
+		for _, child := range appSupportChildren[dirPath] {
+			seen[child] = true
+			if isInstalled(child, "") {
+				return true
+			}
+		}
+		if entries, err := os.ReadDir(dirPath); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() || seen[e.Name()] {
+					continue
+				}
+				if isInstalled(e.Name(), "") {
+					return true
+				}
 			}
 		}
 		return false
 	}
 
 	bases := []string{
-		filepath.Join(home, "Library/Application Support"),
+		appSupportBase,
 		filepath.Join(home, "Library/Containers"),
 	}
 
@@ -466,6 +536,9 @@ func detectOrphanApps(home string, cfg *config.Config, snap *snapshot.Snapshot, 
 			if isInstalled(rel, loc) {
 				continue
 			}
+			if base == appSupportBase && hasInstalledChild(p) {
+				continue
+			}
 			covered[p] = true
 			title := fmt.Sprintf("疑似卸载残留: %s", rel)
 			if loc != "" {
@@ -480,13 +553,13 @@ func detectOrphanApps(home string, cfg *config.Config, snap *snapshot.Snapshot, 
 				Title:          title,
 				Category:       "疑似卸载软件残留",
 				Risk:           "review",
-				ReDownloadCost: "zero",
+				ReDownloadCost: "high",
 				ActionMode:     "backup_recommended",
 				DefaultAction:  "keep",
 				DisplayPath:    cPath,
 				Paths:          []string{cPath},
 				LocalizedName:  loc,
-				Explain:        fmt.Sprintf("在 /Applications 中未匹配到对应主程序（最后修改 %s，%d 个文件）。建议由 Agent 进一步核实或先冷备到外置盘再清理。", fmtDate(d.MTime), d.Files),
+				Explain:        fmt.Sprintf("在 /Applications 中未匹配到对应主程序（最后修改 %s，%d 个文件）。注意：可能是厂商目录或应用用户数据/登录态，清理前务必核实，建议先由 Agent 核实或冷备到外置盘再清理。", fmtDate(d.MTime), d.Files),
 				PhysBytes:      d.Phys,
 				DeltaBytes:     deltas[p],
 				Files:          d.Files,
@@ -497,6 +570,44 @@ func detectOrphanApps(home string, cfg *config.Config, snap *snapshot.Snapshot, 
 		}
 	}
 	return items
+}
+
+func isSystemLibraryEntry(lowerName string) bool {
+	return strings.HasPrefix(lowerName, "com.apple.") ||
+		strings.HasPrefix(lowerName, "group.com.apple.") ||
+		lowerName == "apple" ||
+		lowerName == "cloudkit" ||
+		lowerName == "crashreporter" ||
+		lowerName == "mobilesync"
+}
+
+func compactAppToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.TrimSuffix(s, ".app")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == ' ' || r == '-' || r == '_' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isGenericBundleSegment(seg string) bool {
+	switch seg {
+	case "com", "org", "net", "edu", "gov", "dev", "app", "mac", "macos", "osx",
+		"desktop", "client", "helper", "agent", "service", "daemon",
+		"inc", "llc", "ltd", "corp", "labs", "studio", "tech", "software",
+		"mobile", "lite", "free", "beta", "test", "main", "core", "base",
+		"data", "sync", "cloud", "local", "system", "group", "team",
+		"tools", "tool", "utils", "util", "electron", "browser", "viewer",
+		"editor", "player", "manager", "launcher", "updater", "installer",
+		"widget", "extension", "plugin", "share":
+		return true
+	}
+	return false
 }
 
 // ApplyIgnore evaluates review ignore and bloat watchdog status on a ReviewItem.

@@ -29,6 +29,7 @@ type Finding struct {
 	ActionMode        string `json:"action_mode"`      // trash | backup_recommended | redline
 	RecommendedAction string `json:"recommended_action"`
 	Explain           string `json:"explain"`
+	SuppressReview    bool   `json:"suppress_review,omitempty"`
 	AnalyzedAt        string `json:"analyzed_at,omitempty"`
 }
 
@@ -188,11 +189,42 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		}
 	}
 	cachedIndex := buildCachedPathIndex(home, cached)
+	effCovered := make(map[string]bool, len(covered)+len(cached)*2)
+	for cp, ok := range covered {
+		if ok {
+			effCovered[cp] = true
+		}
+	}
+	baseUser := filepath.Base(filepath.Clean(home))
+	hasBaseUser := baseUser != "" && baseUser != "/" && baseUser != "."
+	for raw := range cached {
+		effCovered[raw] = true
+		if rawExp := expandRawHome(home, raw); rawExp != "" {
+			effCovered[rawExp] = true
+		}
+		if norm := expandAndNormalizePath(home, raw); norm != "" {
+			effCovered[norm] = true
+		}
+		if hasBaseUser && strings.Contains(raw, "<user>") {
+			unredacted := strings.ReplaceAll(raw, "<user>", baseUser)
+			if rawExp := expandRawHome(home, unredacted); rawExp != "" {
+				effCovered[rawExp] = true
+			}
+			if uNorm := expandAndNormalizePath(home, unredacted); uNorm != "" {
+				effCovered[uNorm] = true
+			}
+		}
+	}
 
 	// Helper: check if >=70% of dir's bytes are already explained by covered descendants
 	dirPhys := make(map[string]uint64, len(snap.Scan.Dirs))
+	childDirsByParent := make(map[string][]string)
 	for _, d := range snap.Scan.Dirs {
 		dirPhys[d.Path] = d.Phys
+		parent := filepath.Dir(d.Path)
+		if parent != d.Path {
+			childDirsByParent[parent] = append(childDirsByParent[parent], filepath.Base(d.Path))
+		}
 	}
 	isMostlyCovered := func(dirPath string, total uint64) bool {
 		if total == 0 {
@@ -202,7 +234,7 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		var cov uint64
 		// Sum top-most covered descendants under dirPath
 		var desc []string
-		for cp := range covered {
+		for cp := range effCovered {
 			if strings.HasPrefix(cp, prefix) {
 				desc = append(desc, cp)
 			}
@@ -236,7 +268,10 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 	}
 	var cands []candidate
 	for _, d := range snap.Scan.Dirs {
-		if d.Phys < minBytes || skipRoots[d.Path] || covered[d.Path] {
+		if d.Phys < minBytes || skipRoots[d.Path] || effCovered[d.Path] {
+			continue
+		}
+		if isInstalledAppBundle(home, d.Path) {
 			continue
 		}
 		if !isActionableGranularity(home, d.Path, extraParents) {
@@ -257,7 +292,7 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		})
 	}
 	for _, f := range snap.Scan.LargeFiles {
-		if f.Phys < minBytes || isCoveredOrAncestorCovered(f.Path, covered) {
+		if f.Phys < minBytes || isCoveredOrAncestorCovered(f.Path, effCovered) {
 			continue
 		}
 		if !isActionableGranularity(home, f.Path, extraParents) {
@@ -315,7 +350,11 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 				loc = macos.DisplayName(c.path)
 			}
 		}
-		hints := fuzzyMatchApps(baseName, loc, snap.System.InstalledApps)
+		childDirs := collectDirectChildDirNames(c.path, childDirsByParent[c.path], topChildren)
+		hints := fuzzyMatchAppsWithChildren(baseName, loc, childDirs, snap.System.InstalledApps)
+		suspectedOrphan := len(hints) == 0 &&
+			strings.HasPrefix(c.path, filepath.Join(home, "Library")+"/") &&
+			!isSystemLibraryEntry(baseName)
 		suspects = append(suspects, Suspect{
 			Path:            dispPath,
 			EntryType:       "dir",
@@ -326,7 +365,7 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 			LocalizedName:   loc,
 			TopChildren:     topChildren,
 			MatchedAppsHint: hints,
-			SuspectedOrphan: len(hints) == 0 && strings.HasPrefix(c.path, filepath.Join(home, "Library")+"/"),
+			SuspectedOrphan: suspectedOrphan,
 		})
 	}
 
@@ -336,8 +375,71 @@ func BuildDossier(snap *snapshot.Snapshot, deltas map[string]int64, covered map[
 		Redacted:       redact,
 		InstalledCount: len(snap.System.InstalledApps),
 		Suspects:       suspects,
-		Instructions:   "Analyze each suspect directory or large standalone file using only its metadata and return a JSON array of Finding objects for `disklens import-findings`.",
+		Instructions:   "Analyze each suspect directory or large standalone file using only its metadata and return a JSON array of Finding objects for `disklens import-findings`. Do NOT write normal active `/Applications/*.app` bundles or standard core toolchains as `review` + `keep` cards into `findings.json`; if you only want to suppress a directory from reappearing in future dossiers without creating a review card, set `\"suppress_review\": true`.",
 	}
+}
+
+func expandRawHome(home, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		p = home
+	} else if strings.HasPrefix(p, "~/") {
+		p = filepath.Join(home, p[2:])
+	}
+	return filepath.Clean(p)
+}
+
+func isInstalledAppBundle(home, p string) bool {
+	clean := filepath.Clean(p)
+	if !strings.HasSuffix(strings.ToLower(clean), ".app") {
+		return false
+	}
+	parent := filepath.Dir(clean)
+	if parent == "/Applications" || filepath.Dir(parent) == "/Applications" {
+		return true
+	}
+	if home != "" {
+		userApps := filepath.Join(filepath.Clean(home), "Applications")
+		if parent == userApps || filepath.Dir(parent) == userApps {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemLibraryEntry(name string) bool {
+	fl := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(fl, "com.apple.") ||
+		strings.HasPrefix(fl, "group.com.apple.") ||
+		fl == "apple" ||
+		fl == "cloudkit" ||
+		fl == "crashreporter" ||
+		fl == "mobilesync"
+}
+
+func collectDirectChildDirNames(dirPath string, snapChildren, topChildren []string) []string {
+	seen := make(map[string]bool, len(snapChildren)+len(topChildren))
+	var out []string
+	add := func(name string) {
+		name = strings.TrimSuffix(strings.TrimSpace(name), "/")
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	for _, c := range snapChildren {
+		add(c)
+	}
+	for _, tc := range topChildren {
+		if strings.HasSuffix(tc, "/") {
+			add(tc)
+		}
+	}
+	return out
 }
 
 func normalizeMacOSAlias(p string) string {
@@ -496,17 +598,102 @@ func listTopChildren(dir string, limit int) []string {
 	return names
 }
 
+func compactAppToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.TrimSuffix(s, ".app")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == ' ' || r == '-' || r == '_' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isGenericBundleSegment(seg string) bool {
+	switch seg {
+	case "com", "org", "net", "edu", "gov", "dev", "app", "mac", "macos", "osx",
+		"desktop", "client", "helper", "agent", "service", "daemon",
+		"inc", "llc", "ltd", "corp", "labs", "studio", "tech", "software",
+		"mobile", "lite", "free", "beta", "test", "main", "core", "base",
+		"data", "sync", "cloud", "local", "system", "group", "team",
+		"tools", "tool", "utils", "util", "electron", "browser", "viewer",
+		"editor", "player", "manager", "launcher", "updater", "installer",
+		"widget", "extension", "plugin", "share":
+		return true
+	}
+	return false
+}
+
+func fuzzyMatchAppsWithChildren(folderName, localized string, childDirs []string, apps []macos.InstalledApp) []string {
+	hits := fuzzyMatchApps(folderName, localized, apps)
+	if len(hits) >= 3 || len(childDirs) == 0 {
+		return hits
+	}
+	seen := make(map[string]bool, len(hits))
+	for _, h := range hits {
+		seen[h] = true
+	}
+	for _, child := range childDirs {
+		for _, h := range fuzzyMatchApps(child, "", apps) {
+			if seen[h] {
+				continue
+			}
+			seen[h] = true
+			hits = append(hits, h)
+			if len(hits) >= 3 {
+				return hits
+			}
+		}
+	}
+	return hits
+}
+
 func fuzzyMatchApps(folderName, localized string, apps []macos.InstalledApp) []string {
-	fl := strings.ToLower(folderName)
-	ll := strings.ToLower(localized)
+	fl := strings.ToLower(strings.TrimSpace(folderName))
+	ll := strings.ToLower(strings.TrimSpace(localized))
+	cfl := compactAppToken(fl)
+	cll := compactAppToken(ll)
 	var hits []string
 	for _, a := range apps {
-		nl := strings.ToLower(a.Name)
-		dl := strings.ToLower(a.DisplayName)
-		bl := strings.ToLower(a.BundleID)
-		if (len(nl) >= 4 && (strings.Contains(fl, nl) || strings.Contains(nl, fl))) ||
-			(len(bl) >= 5 && (strings.Contains(fl, bl) || strings.Contains(bl, fl))) ||
-			(ll != "" && (ll == nl || ll == dl)) {
+		nl := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a.Name), ".app"))
+		dl := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a.DisplayName), ".app"))
+		bl := strings.ToLower(strings.TrimSpace(a.BundleID))
+		cnl := compactAppToken(nl)
+		cdl := compactAppToken(dl)
+
+		matched := false
+		if fl != "" && (fl == nl || fl == dl || fl == bl) {
+			matched = true
+		} else if cfl != "" && (cfl == cnl || (cdl != "" && cfl == cdl)) {
+			matched = true
+		} else if ll != "" && (ll == nl || ll == dl || (cll != "" && (cll == cnl || (cdl != "" && cll == cdl)))) {
+			matched = true
+		} else if (len(nl) >= 4 && strings.Contains(fl, nl)) || (len(fl) >= 4 && len(nl) >= 4 && strings.Contains(nl, fl)) {
+			matched = true
+		} else if (len(dl) >= 4 && strings.Contains(fl, dl)) || (len(fl) >= 4 && len(dl) >= 4 && strings.Contains(dl, fl)) {
+			matched = true
+		} else if (len(bl) >= 5 && strings.Contains(fl, bl)) || (len(fl) >= 5 && len(bl) >= 5 && strings.Contains(bl, fl)) {
+			matched = true
+		} else if len(cfl) >= 4 {
+			if (len(cnl) >= 4 && (strings.Contains(cfl, cnl) || strings.Contains(cnl, cfl))) ||
+				(len(cdl) >= 4 && (strings.Contains(cfl, cdl) || strings.Contains(cdl, cfl))) {
+				matched = true
+			} else if bl != "" {
+				parts := strings.Split(bl, ".")
+				for i := 1; i < len(parts); i++ {
+					seg := compactAppToken(parts[i])
+					if len(seg) >= 4 && !isGenericBundleSegment(seg) && (cfl == seg || strings.Contains(cfl, seg) || strings.Contains(seg, cfl)) {
+						matched = true
+						break
+					}
+				}
+			}
+		}
+
+		if matched {
 			hits = append(hits, a.Name)
 			if len(hits) >= 3 {
 				break
@@ -650,9 +837,16 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			return 0, false
 		}
 
+		suppressedIdx := make(map[int]bool)
 		for _, path := range paths {
 			f := cached[path]
 			if idx, exists := findExistingIdx(path); exists {
+				if f.SuppressReview {
+					if items[idx].Source == "orphan" || items[idx].Source == "agent" {
+						suppressedIdx[idx] = true
+					}
+					continue
+				}
 				// Enrich suspected-orphan / generic items with Agent explanation
 				if items[idx].Source == "orphan" {
 					items[idx].Title = f.Title
@@ -685,10 +879,19 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			}
 			abs = matchedAbs
 			dispPath := contractHome(home, abs)
-			if _, exists := findExistingIdx(abs); exists {
+			if idx, exists := findExistingIdx(abs); exists {
+				if f.SuppressReview && (items[idx].Source == "orphan" || items[idx].Source == "agent") {
+					suppressedIdx[idx] = true
+				}
 				continue
 			}
-			if _, exists := findExistingIdx(dispPath); exists {
+			if idx, exists := findExistingIdx(dispPath); exists {
+				if f.SuppressReview && (items[idx].Source == "orphan" || items[idx].Source == "agent") {
+					suppressedIdx[idx] = true
+				}
+				continue
+			}
+			if f.SuppressReview {
 				continue
 			}
 			sum := sha256.Sum256([]byte(dispPath))
@@ -719,6 +922,16 @@ func MergeFindings(items []rules.ReviewItem, snap *snapshot.Snapshot, deltas map
 			seenIDs[it.ID] = true
 			registerIdx(abs, newIdx)
 			registerIdx(dispPath, newIdx)
+		}
+		if len(suppressedIdx) > 0 {
+			filtered := make([]rules.ReviewItem, 0, len(items)-len(suppressedIdx))
+			for i, it := range items {
+				if suppressedIdx[i] {
+					continue
+				}
+				filtered = append(filtered, it)
+			}
+			items = filtered
 		}
 	}
 

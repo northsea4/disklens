@@ -107,7 +107,7 @@ rules:
     paths: ["~/Library/Group Containers/HUAQ24HBR6.dev.orbstack"]
     command: "docker builder prune -af && docker container prune -f"
     process_check: ["OrbStack", "Docker"]
-    explain: "通过 Docker 官方命令安全回收无用 Build Cache 与已停止容器，切勿直接删虚拟磁盘文件。注意：直接释放，不进废纸篓。"
+    explain: "通过 Docker 官方命令安全回收无用 BuildKit 构建缓存与已停止容器：绝不删除任何 Docker 镜像（images，含本地构建镜像）或数据卷（volumes），仅清理 BuildKit 构建缓存与已停止容器；条目展示体积为 OrbStack 虚拟磁盘总占用，并非本次命令的净回收量。切勿直接删虚拟磁盘文件；注意：官方命令直接释放，不进废纸篓。"
 
   - id: android-avd
     title: Android 虚拟设备镜像 (~/.android/avd)
