@@ -13,15 +13,24 @@ description: 当需要在 macOS 上使用 disklens 分析或释放磁盘空间�
 2. **保护用户隐私**：调用 `disklens dossier` 默认加 `--redact`（脱敏用户名）；切勿把 `~/.ssh`、`~/.gnupg`、钥匙串、微信/QQ 聊天库、浏览器个人数据或无关私人文件内容上传至外部上下文。
 3. **重下成本优先于大小**：区分 `zero`（本地编译产物/解压缓存）、`low`（npm/pip/Homebrew 下载包）、`high`（Android NDK/Playwright 内核/大模型权重）与 `irreplaceable`（数据库、聊天记录、iPhone MobileSync 备份、文档）。
 
-## 前置检查：确认 CLI 已安装
+## 前置检查：确认 CLI 已安装与契约一致性
 
-开始第 1 步前，先确认本机 `PATH` 中已可执行 `disklens`：
+开始第 1 步前，先确认本机 `PATH` 中已可执行 `disklens`（`--version` 会一并输出内嵌的 `skill: <8位sha>` 指纹）：
 ```bash
 command -v disklens && disklens --version
 ```
 若未找到命令，暂停后续步骤并提示用户先任选其一安装：
 - **Homebrew（推荐）**：`brew install --cask northsea4/tap/disklens`
 - **本地源码安装**：在 `disklens` 仓库根目录运行 `make install`（或开发期 `make link`），自动安装到 `~/.local/bin/disklens`（需确保 `~/.local/bin` 已加入 `PATH`）。
+
+确认命令可用后，紧接着执行 **CLI ↔ Skill 契约一致性自检**：
+```bash
+disklens skill check <当前 SKILL.md 路径>
+```
+- **退出码 `0`**：当前 `SKILL.md` 与本机 `disklens` 二进制内嵌版本完全匹配，方可继续第 1 步。
+- **退出码非 `0`**：表示存在 **CLI / Skill 版本漂移**（可能是 CLI 已升级但 Skill 滞后，或 Skill 超前而本机 CLI 为旧版）。**必须先停止后续操作并提醒用户存在版本漂移**，严禁带着与当前 CLI 不匹配的 Skill 盲跑后续命令。处理路径二选一：
+  1. 运行 `disklens skill print` 原样读取当前实际运行 CLI 内嵌的精确 `SKILL.md` 契约，并按其内容执行；
+  2. 提示用户按对应安装方式同步更新 CLI 或 Skill（如 `brew upgrade`、仓库 `make install`、`skills-manager-cli` 或 `npx skills update`）后重新运行 `disklens skill check` 核验通过再继续。
 
 ## 标准 5 步协作流程
 
@@ -92,7 +101,7 @@ disklens import-findings /tmp/disklens-findings.json
 启动或复用 `disklens serve` 前，**强制先做以下 3 项检查并向用户说明**：
 1. **检查取证完整性**：运行 `disklens status` 确认本轮是否已完成取证（是否存在大量未覆盖 `dossier` 缺口）。
 2. **检查 `findings.json` 质量**：结合 `disklens status` 或 `disklens findings list` 检查 `findings.json` 更新时间与 `keep` 噪音占比。
-3. **检查服务版本一致性**：若已有 `disklens serve` 进程在运行，通过 `/api/status` 返回的 `version` 字段对照 `disklens --version`；若版本落后，须先停旧进程并**立即用新版重启**后再提供访问地址。
+3. **检查服务版本一致性**：若已有 `disklens serve` 进程在运行，通过 `/api/status` 返回的 `version`（及 `skill_sha`）字段对照 `disklens --version`；若版本落后或指纹不一致，须先停旧进程并**立即用新版重启**后再提供访问地址。
 
 启动命令：
 - 本机浏览器审核：`disklens serve`

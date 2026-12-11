@@ -84,6 +84,7 @@ func setupTestServerEnv(t *testing.T, lan bool) (http.Handler, string, string, s
 		LAN:        lan,
 		Version:    "v0.1.0-test",
 		Commit:     "abc1234",
+		SkillSHA:   "1234abcd",
 		OverviewFn: func(hm string, latest *snapshot.Snapshot) macos.SystemContext {
 			return macos.SystemContext{
 				Hostname: "test-mac",
@@ -308,7 +309,7 @@ func TestOverviewPlanLimitAndQR(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.Status != "ok" || st.Version != "v0.1.0-test" || st.Commit != "abc1234" || st.LANMode {
+	if st.Status != "ok" || st.Version != "v0.1.0-test" || st.Commit != "abc1234" || st.SkillSHA != "1234abcd" || st.LANMode {
 		t.Fatalf("unexpected /api/status response: %+v", st)
 	}
 	// POST /api/status rejected with 405

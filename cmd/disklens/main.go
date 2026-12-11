@@ -26,6 +26,7 @@ import (
 	"github.com/northsea4/disklens/internal/scanner"
 	"github.com/northsea4/disklens/internal/server"
 	"github.com/northsea4/disklens/internal/snapshot"
+	"github.com/northsea4/disklens/skills"
 	"github.com/spf13/cobra"
 )
 
@@ -40,9 +41,10 @@ var (
 )
 
 type buildMeta struct {
-	Version string
-	Commit  string
-	Date    string
+	Version  string
+	Commit   string
+	Date     string
+	SkillSHA string
 }
 
 func resolveBuildMeta(ver, rev, built string, bi *debug.BuildInfo) buildMeta {
@@ -135,7 +137,9 @@ func isDigitString(s string) bool {
 
 func currentBuildMeta() buildMeta {
 	bi, _ := debug.ReadBuildInfo()
-	return resolveBuildMeta(version, commit, date, bi)
+	m := resolveBuildMeta(version, commit, date, bi)
+	m.SkillSHA = skills.ShortSHA256()
+	return m
 }
 
 func formatVersionString(m buildMeta) string {
@@ -145,6 +149,9 @@ func formatVersionString(m buildMeta) string {
 	}
 	if m.Date != "" && m.Date != "unknown" {
 		parts = append(parts, "built: "+m.Date)
+	}
+	if m.SkillSHA != "" {
+		parts = append(parts, "skill: "+m.SkillSHA)
 	}
 	if len(parts) == 0 {
 		return m.Version
@@ -182,6 +189,7 @@ func newRootCmd(home string) *cobra.Command {
 		newIgnoreCmd(),
 		newServeCmd(home),
 		newApplyCmd(home),
+		newSkillCmd(home),
 	)
 
 	configureChineseCLI(rootCmd)
@@ -1590,6 +1598,7 @@ func newServeCmd(home string) *cobra.Command {
 				LAN:        lan,
 				Version:    meta.Version,
 				Commit:     meta.Commit,
+				SkillSHA:   meta.SkillSHA,
 			}, os.Stdout)
 		},
 	}

@@ -111,9 +111,11 @@ disklens apply --apply
 | `disklens import-findings [--replace] <file>` | 导入 AI Agent 生成的语义取证结论（支持目录与单文件路径；`--replace` 校验并备份后整份替换） |
 | `disklens findings <list\|remove>` | 查看 `findings.json` 统计/明细（`list [--json]`），或移除指定路径及历史 `.app` 噪音项（`remove <path...> [--prune-apps]`） |
 | `disklens ignore <add\|list\|rm>` | 管理审核忽略规则、膨胀唤醒阈值，并可通过 `list` 查看 `scan_exclude` 与 `scan_include` |
-| `disklens serve [--lan] [--port 8765]` | 启动内置 Web 审核看板（管理审核忽略与 `scan_include`，只读审核并保存计划，`/api/status` 暴露服务 `version`） |
+| `disklens serve [--lan] [--port 8765]` | 启动内置 Web 审核看板（管理审核忽略与 `scan_include`，只读审核并保存计划，`/api/status` 暴露服务 `version` 与 `skill_sha`） |
 | `disklens plan add <path...> [--action trash\|backup_then_trash] [--title <title>]` | 校验红线并将指定目标规范写入/合并至 `plan.json`（替代手写计划） |
 | `disklens apply [plan.json] [--apply]` | 预演校验或安全执行已保存的清理计划 |
+| `disklens skill check <path> [--json]` | 校验指定 `SKILL.md` 与当前 CLI 内嵌版本的 SHA-256 一致性，防止 CLI/Skill 版本漂移 |
+| `disklens skill print` | 向 stdout 原样输出当前 CLI 二进制内嵌的完整 `SKILL.md` |
 
 运行 `disklens --help` 或 `disklens <命令> --help` 查看完整参数。
 
@@ -122,6 +124,8 @@ disklens apply --apply
 如果你使用 **Claude Code、Codex、Cursor、Antigravity** 等 AI 工具，可以安装内置的 [disklens Skill](skills/disklens/SKILL.md)，让 AI 直接按安全规范协助你扫描磁盘、识别未知大目录并生成清理计划。
 
 > **前提**：请先完成上方的 `disklens` CLI 安装（`disklens --version` 可正常运行）。
+>
+> **版本一致性自检**：`disklens --version` 会展示内嵌的 `skill:` 8 位指纹；可随时运行 `disklens skill check <SKILL.md 路径>` 校验本地 Skill 是否与当前运行的 CLI 一致，或通过 `disklens skill print` 直接查看/导出当前 CLI 的精确配套 Skill。
 
 ### 安装 Skill
 

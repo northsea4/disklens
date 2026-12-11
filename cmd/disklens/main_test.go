@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -15,6 +16,7 @@ import (
 	"github.com/northsea4/disklens/internal/plan"
 	"github.com/northsea4/disklens/internal/scanner"
 	"github.com/northsea4/disklens/internal/snapshot"
+	"github.com/northsea4/disklens/skills"
 )
 
 func TestStatusFailsOnCorruptedFindingsJSON(t *testing.T) {
@@ -158,7 +160,7 @@ func TestRootCmdChineseHelpAndVersion(t *testing.T) {
 		if err := rootVer.Execute(); err != nil {
 			t.Fatalf("execute %s failed: %v", flag, err)
 		}
-		want := "disklens v0.1.0 (commit: abc1234, built: 2026-12-06T12:00:00Z)\n"
+		want := fmt.Sprintf("disklens v0.1.0 (commit: abc1234, built: 2026-12-06T12:00:00Z, skill: %s)\n", skills.ShortSHA256())
 		if out.String() != want {
 			t.Fatalf("unexpected %s output: got %q, want %q", flag, out.String(), want)
 		}
@@ -212,6 +214,26 @@ func TestResolveBuildMeta(t *testing.T) {
 	got = resolveBuildMeta("dev", "none", "unknown", &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}})
 	if s := formatVersionString(got); s != "dev" {
 		t.Fatalf("expected plain dev fallback, got %q", s)
+	}
+
+	// 5. SkillSHA appended to formatted version string (both full and minimal dev)
+	withSkill := buildMeta{
+		Version:  "v0.9.9",
+		Commit:   "1234567",
+		Date:     "2026-01-01T00:00:00Z",
+		SkillSHA: "deadbeef",
+	}
+	if s := formatVersionString(withSkill); s != "v0.9.9 (commit: 1234567, built: 2026-01-01T00:00:00Z, skill: deadbeef)" {
+		t.Fatalf("unexpected formatted string with SkillSHA: %q", s)
+	}
+	devWithSkill := buildMeta{
+		Version:  "dev",
+		Commit:   "none",
+		Date:     "unknown",
+		SkillSHA: "deadbeef",
+	}
+	if s := formatVersionString(devWithSkill); s != "dev (skill: deadbeef)" {
+		t.Fatalf("unexpected dev formatted string with SkillSHA: %q", s)
 	}
 }
 

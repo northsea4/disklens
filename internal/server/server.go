@@ -56,16 +56,18 @@ type Options struct {
 	Token      string // Optional fixed token (used in tests; random 128-bit hex when empty & LAN=true)
 	Version    string // Optional CLI app version exposed to Web UI
 	Commit     string // Optional CLI build commit exposed to Web UI
+	SkillSHA   string // Optional embedded SKILL.md short SHA256 exposed via /api/status
 
 	// OverviewFn optionally overrides live macOS system context collection (used in tests).
 	OverviewFn func(home string, latest *snapshot.Snapshot) macos.SystemContext
 }
 
 type StatusResponse struct {
-	Status  string `json:"status"`
-	Version string `json:"version"`
-	Commit  string `json:"commit,omitempty"`
-	LANMode bool   `json:"lan_mode"`
+	Status   string `json:"status"`
+	Version  string `json:"version"`
+	Commit   string `json:"commit,omitempty"`
+	SkillSHA string `json:"skill_sha,omitempty"`
+	LANMode  bool   `json:"lan_mode"`
 }
 
 type OverviewResponse struct {
@@ -453,10 +455,11 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		Status:  "ok",
-		Version: s.opts.Version,
-		Commit:  s.opts.Commit,
-		LANMode: s.opts.LAN,
+		Status:   "ok",
+		Version:  s.opts.Version,
+		Commit:   s.opts.Commit,
+		SkillSHA: s.opts.SkillSHA,
+		LANMode:  s.opts.LAN,
 	})
 }
 
