@@ -49,6 +49,21 @@ disklens dossier --top 25 --min-mb 200 --redact -o /tmp/disklens-dossier.json
 ```bash
 disklens import-findings /tmp/disklens-findings.json
 ```
+- **语义取证与去噪纪律**：
+  - `dossier` 已默认排除正常已安装的 `/Applications/*.app` 本体；**严禁** AI 把正常在用的已安装应用本体、常规核心工具链写入 `findings.json` 作为 `review + keep` 噪音卡片。
+  - 若某条目仅需标记为「已核查覆盖」以防止 `dossier` 重复吐出，而不在看板生成干扰卡片，可在 `Finding` 中使用可选字段 `"suppress_review": true`。
+- **维护命令**：
+  ```bash
+  # 查看 findings.json 总数、更新时间、keep/suppress_review 数量及明细
+  disklens findings list [--json]
+
+  # 移除指定路径或批量清理历史 /Applications/*.app、~/Applications/*.app 噪音项
+  disklens findings remove <path...>
+  disklens findings remove --prune-apps
+
+  # 校验合法并自动备份原文件后，整份替换现有 findings.json
+  disklens import-findings --replace /tmp/disklens-findings.json
+  ```
 每条 `Finding` 必须包含以下字段：
 ```json
 [
@@ -73,7 +88,13 @@ disklens import-findings /tmp/disklens-findings.json
 - 任何疑似系统核心、密钥、本地数据库、用户创作或 iOS 备份目录，务必标为 `backup` 或 `redline`，**宁可保守保留或建议冷备，绝不误标 `safe`**。
 - **完成判据**：`disklens import-findings` 返回成功且 `disklens status` 展示出已合并的语义结论。
 
-### 第 4 步：启动人机共审 Web 看板
+### 第 4 步：开看板前状态预检与启动人机共审 Web 看板
+启动或复用 `disklens serve` 前，**强制先做以下 3 项检查并向用户说明**：
+1. **检查取证完整性**：运行 `disklens status` 确认本轮是否已完成取证（是否存在大量未覆盖 `dossier` 缺口）。
+2. **检查 `findings.json` 质量**：结合 `disklens status` 或 `disklens findings list` 检查 `findings.json` 更新时间与 `keep` 噪音占比。
+3. **检查服务版本一致性**：若已有 `disklens serve` 进程在运行，通过 `/api/status` 返回的 `version` 字段对照 `disklens --version`；若版本落后，须先停旧进程并**立即用新版重启**后再提供访问地址。
+
+启动命令：
 - 本机浏览器审核：`disklens serve`
 - 手机局域网扫码审核（自动生成一次性 128-bit Token 与二维码）：`disklens serve --lan`
 - 引导用户在看板中：
@@ -84,15 +105,20 @@ disklens import-findings /tmp/disklens-findings.json
   5. 点击「保存清理计划」写入 `plan.json`。
 - **完成判据**：用户确认已在看板保存 `plan.json`（或已通过导出获取计划 JSON）。
 
-### 第 5 步：终端只读预演与显式确认执行
-1. 先运行只读预演，并向用户汇报逐项校验结果（红线检查、外置盘余量、官方 CLI 直清提示、运行中进程警告）：
+### 第 5 步：生成/预演计划与显式确认执行
+1. **规范生成单点计划（替代手写 `plan.json`）**：若需在终端直接把特定目标加入清理计划，使用 `plan add`（纯写入 `plan.json`、自动走红线校验并保留既有计划项）：
+   ```bash
+   disklens plan add <path...> [--action trash|backup_then_trash] [--title "..."]
+   ```
+2. **只读预演与展示精确路径清单**：运行只读预演，并向用户汇报逐项校验结果（红线检查、外置盘余量、官方 CLI 直清提示、运行中进程警告）：
    ```bash
    disklens apply
    ```
-2. **暂停等待用户明确书面确认**。仅当用户明确表示同意执行后，再在终端执行：
+   > **安全铁律细则**：即使在用户口头提出删除特定目标后，通过 `plan add` 生成计划（尤其是自动扩展了关联目录如 `system-images`/`.ini`）后，仍须先执行 `disklens apply` 并**暂停向用户展示预演精确路径清单**，获用户书面确认后再执行 `disklens apply --apply`（严禁跳步直接连跑 `--apply --yes`）。
+3. **显式确认后执行**：仅当用户明确表示同意执行后，再在终端执行：
    ```bash
    disklens apply --apply
    ```
    （需要压缩归档时可附加 `--gzip`，需临时指定外置盘目录时可附加 `--backup-root /Volumes/<Disk>`）。
-3. 执行后提示用户刷新 `disklens serve` 看板（「✅ 已处理」分页自动收录历史记录、`.tar` 冷备路径与 `restore.sh`），并建议执行一次 `disklens scan` 留存清理后快照对比释放效果。
+4. 执行后提示用户刷新 `disklens serve` 看板（「✅ 已处理」分页自动收录历史记录、`.tar` 冷备路径与 `restore.sh`），并建议执行一次 `disklens scan` 留存清理后快照对比释放效果。
 - **完成判据**：`history.json` 记录本次执行条目、`plan.json` 已移除已完成项，且任何冷备条目均附带经 `tar -tf` 与 SHA-256 校验通过的归档及可执行 `restore.sh`。

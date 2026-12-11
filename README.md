@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **高速精准扫描**：基于 macOS 原生 `getattrlistbulk()` 多线程扫描，按 APFS 真实物理块占用统计，自动去重硬链接并严防跨挂载误扫；全盘模式默认扫描 8 个标准根（`/Applications`、`/Library`、`/opt`、`/private/var`、`/private/tmp`、`/Users/Shared`、`~`、`~/Library`），并支持 `scan_include` 自定义额外扫描路径与 `--path` 即时定向扫描。
-- **内置规则 + AI 语义取证**：内置重下成本分层（`zero` / `low` / `high` / `irreplaceable`）与保护白名单；未命中的大体积目录及直属超大单文件（`entry_type: "file"`）均可导出脱敏取证包（`dossier`），交由任意 AI Agent 分析并回写结论。
+- **内置规则 + AI 语义取证**：内置重下成本分层（`zero` / `low` / `high` / `irreplaceable`）与保护白名单（`dossier` 默认排除正常已安装的 `/Applications/*.app` 本体）；未命中的大体积目录及直属超大单文件（`entry_type: "file"`）均可导出脱敏取证包（`dossier`），交由任意 AI Agent 分析并回写结论（支持 `suppress_review` 去噪与 `findings` 维护）。
 - **排除不失明 & 趋势追踪**：`Review Ignore` 隐藏已审目录但继续统计真实体积，支持膨胀唤醒阈值（Bloat Watchdog）；每次全盘扫描保存压缩快照并自动计算体积增长（Growth Delta）。
 - **内置 Web 审核看板 & 手机扫码**：单二进制内嵌 Web 界面，支持 `--lan` 生成一次性随机令牌与终端二维码手机审批；看板可管理审核忽略与自定义额外扫描路径（`scan_include`），且仅生成清理计划，无任何删除接口。
 - **事务级安全执行**：默认 `--dry-run` 只读预演；内置红线路径（含 `/System`、`/usr`、`/private/tmp` 根目录本身及 `~/.ssh` 等敏感路径）与防符号链接穿透拦截；支持外置盘无损冷备（exFAT 自动 BSD `tar` 归档 + SHA-256 校验 + 一键 `restore.sh`）、标准废纸篓移除（支持 Finder「放回原处」）及官方 CLI 白名单直清。
@@ -39,6 +39,7 @@ disklens --version
 ```bash
 # 全盘扫描（默认覆盖 8 个标准根 + config.yaml 中的 scan_include）并保存压缩历史快照
 disklens scan
+# 查看最新快照概览、findings.json 摘要与未覆盖 dossier 缺口提示（>=200 MiB）
 disklens status
 
 # 即时定向扫描指定目录（可重复传 --path；仅输出 Top 目录/单文件摘要或 JSON，绝不写入 snapshots/）
@@ -56,6 +57,11 @@ disklens scan --path ~/Downloads -o /tmp/downloads-scan.json
 ```bash
 disklens dossier --top 25 --min-mb 200 --redact -o /tmp/dossier.json
 disklens import-findings /tmp/findings.json
+
+# 校验并备份原文件后整份替换 findings.json，或维护已有条目
+disklens import-findings --replace /tmp/findings.json
+disklens findings list [--json]
+disklens findings remove --prune-apps
 ```
 
 ### 3. 管理审核忽略与膨胀唤醒（可选）
@@ -81,8 +87,13 @@ disklens serve --lan
 
 ### 5. 终端预演与确认执行
 
+除了在 Web 看板保存计划，也可在终端通过 `disklens plan add` 规范生成单点清理计划（自动走红线校验并保留既有计划项）：
+
 ```bash
-# 只读预演（默认 --dry-run，逐项校验红线、外置盘余量与运行中进程）
+# 将指定目标写入 plan.json（纯写计划，不删文件）
+disklens plan add ~/Library/Caches/example-cache --action trash --title "清理示例缓存"
+
+# 只读预演（默认 --dry-run，逐项校验红线、外置盘余量、运行中进程与精确路径清单）
 disklens apply
 
 # 确认无误后正式执行
@@ -95,11 +106,13 @@ disklens apply --apply
 | :--- | :--- |
 | `disklens scan` | 全盘只读扫描（8 个默认根 + `scan_include`）并保存压缩历史快照 |
 | `disklens scan --path <dir> [--top 20] [--json] [-o <file>]` | 即时定向扫描指定目录（可重复 `--path`），输出 Top 目录/单文件摘要或 JSON，不写快照 |
-| `disklens status` | 查看最新快照概览、空间变化与待审大户 |
-| `disklens dossier` | 导出未覆盖大目录及直属超大单文件（`entry_type: "file"`）的脱敏取证包供 AI Agent 分析 |
-| `disklens import-findings <file>` | 导入 AI Agent 生成的语义取证结论（支持目录与单文件路径） |
+| `disklens status` | 查看最新快照概览、空间变化、`findings.json` 摘要与未覆盖 `dossier` 缺口提示 |
+| `disklens dossier` | 导出未覆盖大目录及直属超大单文件（`entry_type: "file"`）的脱敏取证包供 AI Agent 分析（默认排除正常已安装 `.app`） |
+| `disklens import-findings [--replace] <file>` | 导入 AI Agent 生成的语义取证结论（支持目录与单文件路径；`--replace` 校验并备份后整份替换） |
+| `disklens findings <list\|remove>` | 查看 `findings.json` 统计/明细（`list [--json]`），或移除指定路径及历史 `.app` 噪音项（`remove <path...> [--prune-apps]`） |
 | `disklens ignore <add\|list\|rm>` | 管理审核忽略规则、膨胀唤醒阈值，并可通过 `list` 查看 `scan_exclude` 与 `scan_include` |
-| `disklens serve [--lan] [--port 8765]` | 启动内置 Web 审核看板（管理审核忽略与 `scan_include`，只读审核并保存计划） |
+| `disklens serve [--lan] [--port 8765]` | 启动内置 Web 审核看板（管理审核忽略与 `scan_include`，只读审核并保存计划，`/api/status` 暴露服务 `version`） |
+| `disklens plan add <path...> [--action trash\|backup_then_trash] [--title <title>]` | 校验红线并将指定目标规范写入/合并至 `plan.json`（替代手写计划） |
 | `disklens apply [plan.json] [--apply]` | 预演校验或安全执行已保存的清理计划 |
 
 运行 `disklens --help` 或 `disklens <命令> --help` 查看完整参数。
